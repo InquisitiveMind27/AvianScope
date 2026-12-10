@@ -1,0 +1,3199 @@
+```{r setup, warning=FALSE, message=FALSE}
+# Install pacman if needed
+if (!require("pacman")) install.packages("pacman")
+
+
+
+
+# Load packages
+pacman::p_load(
+  tidyverse,
+  ggplot2,
+  dplyr,
+  readr,
+  broom,
+  usmap,
+  ranger,
+  lme4
+)
+
+
+
+
+# MASS is only used via MASS::glm.nb() below and is deliberately NOT attached
+# with library()/p_load, because MASS::select() would silently override
+# dplyr::select() used throughout the rest of this document.
+if (!requireNamespace("MASS", quietly = TRUE)) install.packages("MASS")
+```
+
+
+
+
+```{r load-data}
+# Find every state/province bird-count file. Each file is summarized before
+# combining them so all 7+ million source rows do not stay in memory.
+state_files <- list.files(
+  "datasets/States",
+  pattern = "\\.csv$",
+  full.names = TRUE,
+  recursive = TRUE
+)
+
+
+
+
+# Fail with a clear message instead of a confusing join error further down.
+if (length(state_files) == 0) {
+  stop(
+    "No CSV files found in 'datasets/States'. Check that the folder exists ",
+    "relative to this .Rmd file's location (current working directory: ",
+    getwd(), ") and that it contains the per-state count files."
+  )
+}
+
+
+
+
+# Add all species together to get one total bird count per U.S. route survey.
+# CountryNum 840 restricts the combined files to U.S. states.
+bird_totals <- map_dfr(state_files, function(state_file) {
+  read_csv(
+    state_file,
+    col_select = c("RouteDataID", "CountryNum", "SpeciesTotal"),
+    na = c("", "NULL"),
+    show_col_types = FALSE,
+    progress = FALSE
+  ) %>%
+    filter(CountryNum == 840) %>%
+    group_by(RouteDataID) %>%
+    summarise(
+      birds = sum(SpeciesTotal, na.rm = TRUE),
+      .groups = "drop"
+    )
+})
+
+
+
+
+vehicle_raw <- read.csv(
+  "datasets/VehicleData.csv",
+  na.strings = c("NULL", "")
+)
+
+
+
+
+# Keep all U.S. state surveys and calculate vehicle and noise totals.
+# StateNum is kept (instead of dropped) so results can be broken out by state.
+route_data <- vehicle_raw %>%
+  filter(CountryNum == 840) %>%
+  mutate(
+    vehicles = rowSums(across(Car1:Car50), na.rm = TRUE),
+    noisy_stops = rowSums(across(Noise1:Noise50), na.rm = TRUE)
+  ) %>%
+  select(RouteDataID, StateNum, Year, vehicles, noisy_stops)
+
+
+
+
+# BBS StateNum codes for the U.S., taken directly from the dataset metadata
+# (Hawaii and D.C. are not part of the BBS road-based sampling frame).
+state_lookup <- tibble::tribble(
+  ~StateNum, ~state_name,          ~state_abb,
+  2,  "Alabama",        "AL",
+  3,  "Alaska",         "AK",
+  6,  "Arizona",        "AZ",
+  7,  "Arkansas",       "AR",
+  14, "California",     "CA",
+  17, "Colorado",       "CO",
+  18, "Connecticut",    "CT",
+  21, "Delaware",       "DE",
+  25, "Florida",        "FL",
+  27, "Georgia",        "GA",
+  33, "Idaho",          "ID",
+  34, "Illinois",       "IL",
+  35, "Indiana",        "IN",
+  36, "Iowa",           "IA",
+  38, "Kansas",         "KS",
+  39, "Kentucky",       "KY",
+  42, "Louisiana",      "LA",
+  44, "Maine",          "ME",
+  46, "Maryland",       "MD",
+  47, "Massachusetts",  "MA",
+  49, "Michigan",       "MI",
+  50, "Minnesota",      "MN",
+  51, "Mississippi",    "MS",
+  52, "Missouri",       "MO",
+  53, "Montana",        "MT",
+  54, "Nebraska",       "NE",
+  55, "Nevada",         "NV",
+  58, "New Hampshire",  "NH",
+  59, "New Jersey",     "NJ",
+  60, "New Mexico",     "NM",
+  61, "New York",       "NY",
+  63, "North Carolina", "NC",
+  64, "North Dakota",   "ND",
+  66, "Ohio",           "OH",
+  67, "Oklahoma",       "OK",
+  69, "Oregon",         "OR",
+  72, "Pennsylvania",   "PA",
+  77, "Rhode Island",   "RI",
+  80, "South Carolina", "SC",
+  81, "South Dakota",   "SD",
+  82, "Tennessee",      "TN",
+  83, "Texas",          "TX",
+  85, "Utah",           "UT",
+  87, "Vermont",        "VT",
+  88, "Virginia",       "VA",
+  89, "Washington",     "WA",
+  90, "West Virginia",  "WV",
+  91, "Wisconsin",      "WI",
+  92, "Wyoming",        "WY"
+)
+
+
+
+
+# Weather.csv supplies the official BBS data-quality flag (RunType) and start
+# temperature, which is recorded in either F or C depending on the state.
+weather_raw <- read.csv(
+  "datasets/Weather.csv",
+  na.strings = c("NULL", "")
+)
+
+
+
+
+weather_data <- weather_raw %>%
+  filter(CountryNum == 840) %>%
+  mutate(
+    start_temp_f = if_else(TempScale == "C", StartTemp * 9 / 5 + 32, StartTemp)
+  ) %>%
+  select(RouteDataID, RunType, start_temp_f)
+
+
+
+
+# Match each total bird count with the corresponding vehicle/noise survey,
+# then attach the state name and weather-quality fields.
+bird_data <- route_data %>%
+  inner_join(bird_totals, by = "RouteDataID") %>%
+  left_join(state_lookup, by = "StateNum") %>%
+  left_join(weather_data, by = "RouteDataID") %>%
+  mutate(
+    noise_level = case_when(
+      noisy_stops == 0 ~ "No noisy stops",
+      noisy_stops <= 5 ~ "1-5 noisy stops",
+      TRUE ~ "More than 5 noisy stops"
+    )
+  )
+```
+
+
+
+
+```{r data-checks}
+# Sanity-check the two fields that produced suspicious plots: absurdly high
+# bird totals and impossible start temperatures.
+summary(bird_data$birds)
+summary(bird_data$start_temp_f)
+
+
+
+
+# Show the most extreme rows so we can tell if they're real or data errors.
+bird_data %>%
+  arrange(desc(birds)) %>%
+  select(RouteDataID, StateNum, Year, birds, vehicles, noisy_stops) %>%
+  head(10)
+
+
+
+
+bird_data %>%
+  arrange(desc(start_temp_f)) %>%
+  select(RouteDataID, StateNum, Year, start_temp_f) %>%
+  head(10)
+```
+
+
+
+
+```{r clean-data}
+# Remove values that are physically implausible for an outdoor summer bird
+# survey rather than guessing arbitrary cutoffs:
+# - Start temperature: keep only -20F to 130F, a generous range that covers
+#   every BBS region (desert routes included). Anything outside that is a
+#   data-entry/unit error, not a real morning temperature.
+# - Bird counts: use Tukey's 1.5*IQR rule to flag extreme outliers rather
+#   than picking a number by eye. A handful of routes in the millions are
+#   almost certainly errors (duplicated rows, mis-joined species files, etc.)
+#   rather than real counts.
+# - Years: keep observations from 1998 onward so earlier records do not enter
+#   the models or visualizations.
+temp_bounds <- c(-20, 130)
+
+
+
+
+bird_q <- quantile(bird_data$birds, c(0.25, 0.75), na.rm = TRUE)
+bird_upper <- bird_q[2] + 1.5 * (bird_q[2] - bird_q[1])
+
+
+
+
+bird_data_clean <- bird_data %>%
+  filter(
+    Year >= 1998,
+    is.na(start_temp_f) | between(start_temp_f, temp_bounds[1], temp_bounds[2]),
+    birds <= bird_upper
+  )
+
+
+
+
+cat(
+  "Rows before cleaning:", nrow(bird_data), "\n",
+  "Rows after cleaning:", nrow(bird_data_clean), "\n",
+  "Rows removed:", nrow(bird_data) - nrow(bird_data_clean), "\n",
+  "Rows before 1998 removed:", sum(bird_data$Year < 1998, na.rm = TRUE), "\n",
+  "Bird-count outlier cutoff (upper):", round(bird_upper), "\n"
+)
+```
+
+
+
+
+# Exploratory Data Analysis (EDA)
+
+
+## Distribution of state-year bird counts
+
+
+Each observation below is one state in one year. `Total_birds` adds the
+cleaned route-level bird counts within that state and year. Because states with
+more surveyed routes can have larger totals, the accompanying table also keeps
+the number of route surveys and the mean and median count per route.
+
+
+```{r eda-state-year-bird-counts}
+state_year_bird_counts <- bird_data_clean %>%
+  filter(!is.na(state_name)) %>%
+  group_by(Year, StateNum, state_name, state_abb) %>%
+  summarise(
+    Total_birds = sum(birds),
+    Routes_surveyed = n_distinct(RouteDataID),
+    Mean_birds_per_route = mean(birds),
+    Median_birds_per_route = median(birds),
+    .groups = "drop"
+  ) %>%
+  arrange(Year, state_name)
+
+
+
+
+# This table contains one row for every available state-year combination.
+state_year_bird_counts
+```
+
+
+
+
+```{r eda-state-year-bird-count-histogram, fig.width=10, fig.height=6}
+# Put every state-year total into one common distribution. Each row in
+# state_year_bird_counts contributes one observation to this histogram.
+state_year_bird_summary <- state_year_bird_counts %>%
+  summarise(
+    Number_of_state_years = n(),
+    Mean_birds_count = mean(Total_birds),
+    SD_birds_count = sd(Total_birds)
+  )
+
+
+
+
+state_year_bird_summary
+
+
+
+
+mean_birds_count <- state_year_bird_summary$Mean_birds_count
+sd_birds_count <- state_year_bird_summary$SD_birds_count
+
+
+
+
+ggplot(state_year_bird_counts, aes(x = Total_birds)) +
+  geom_histogram(
+    bins = 30,
+    boundary = 0,
+    color = "white",
+    fill = "#4C78A8",
+    alpha = 0.85
+  ) +
+  geom_vline(
+    xintercept = mean_birds_count,
+    color = "#D55E00",
+    linewidth = 0.9,
+    linetype = "dashed"
+  ) +
+  geom_vline(
+    xintercept = c(
+      mean_birds_count - sd_birds_count,
+      mean_birds_count + sd_birds_count
+    ),
+    color = "#009E73",
+    linewidth = 0.8,
+    linetype = "dotted"
+  ) +
+  scale_x_continuous(labels = scales::label_number(big.mark = ",")) +
+  labs(
+    title = "Distribution of Bird Counts Across All State-Year Observations",
+    subtitle = paste0(
+      "Each observation is one state's cleaned total for one year; ",
+      "orange = mean, green = mean +/- 1 SD"
+    ),
+    x = "Bird count for one state-year",
+    y = "Number of state-year observations",
+    caption = paste0(
+      "State totals are influenced by both bird abundance and the number ",
+      "of routes surveyed; consult the state-year table above."
+    )
+  ) +
+  theme_minimal(base_size = 12)
+```
+
+
+
+## Route-survey bird-count distributions by state
+
+
+```{r eda-state-median-bird-counts}
+# For each state, calculate the median birds value across route surveys.
+# Print every state, ordered from the highest median to the lowest.
+state_median_bird_counts <- bird_data_clean %>%
+  filter(!is.na(state_name), !is.na(state_abb)) %>%
+  group_by(state_name, state_abb) %>%
+  summarise(
+    Median_birds_per_route_survey = median(birds),
+    Route_surveys = n_distinct(RouteDataID),
+    Years_available = n_distinct(Year),
+    .groups = "drop"
+  ) %>%
+  arrange(desc(Median_birds_per_route_survey))
+
+
+
+
+print(state_median_bird_counts, n = Inf)
+```
+
+
+
+
+## Mean bird count per route survey by year
+
+
+```{r eda-annual-mean-route-survey-birds}
+# Each yearly mean gives every cleaned route survey equal weight.
+annual_mean_route_birds <- bird_data_clean %>%
+  group_by(Year) %>%
+  summarise(
+    Mean_birds_per_route_survey = mean(birds),
+    SD_birds_per_route_survey = sd(birds),
+    Route_surveys = n_distinct(RouteDataID),
+    Standard_error = SD_birds_per_route_survey / sqrt(Route_surveys),
+    CI_lower = Mean_birds_per_route_survey -
+      qt(0.975, df = Route_surveys - 1) * Standard_error,
+    CI_upper = Mean_birds_per_route_survey +
+      qt(0.975, df = Route_surveys - 1) * Standard_error,
+    .groups = "drop"
+  ) %>%
+  arrange(Year)
+
+
+
+
+annual_mean_route_birds
+```
+
+
+
+
+```{r eda-annual-mean-route-survey-line-graph, fig.width=10, fig.height=5}
+ggplot(
+  annual_mean_route_birds,
+  aes(x = Year, y = Mean_birds_per_route_survey)
+) +
+  geom_ribbon(
+    aes(ymin = CI_lower, ymax = CI_upper),
+    fill = "#56B4E9",
+    alpha = 0.22
+  ) +
+  geom_line(color = "#0072B2", linewidth = 1.1) +
+  geom_point(color = "#0072B2", size = 2) +
+  scale_x_continuous(
+    breaks = seq(
+      min(annual_mean_route_birds$Year),
+      max(annual_mean_route_birds$Year),
+      by = 2
+    )
+  ) +
+  scale_y_continuous(labels = scales::label_number(big.mark = ",")) +
+  labs(
+    title = "Mean Bird Count per Route Survey by Year",
+    subtitle = "Shaded area represents the 95% confidence interval for the mean",
+    x = "Year",
+    y = "Mean bird count per route survey",
+    caption = "Each observation is one cleaned RouteDataID."
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1)
+  )
+```
+
+
+
+
+# Vehicle–Bird Relationships in the Three Highest-Median States
+
+
+The three states are selected automatically from the state-level median table
+above. Within each selected state, the analysis returns to route-survey-level
+data and fits a separate exploratory model of `birds ~ vehicles`.
+
+
+
+```{r top-three-states-vehicle-linear-models}
+# Fit birds ~ vehicles separately within each of the three selected states.
+top_three_state_vehicle_data <- bird_data_clean %>%
+  semi_join(
+    state_median_bird_counts %>%
+      slice_head(n = 3) %>%
+      select(state_name, state_abb),
+    by = c("state_name", "state_abb")
+  )
+
+
+
+
+top_state_vehicle_lm_results <- top_three_state_vehicle_data %>%
+  group_by(state_name, state_abb) %>%
+  group_modify(~ {
+    state_fit <- lm(birds ~ vehicles, data = .x)
+    slope_result <- broom::tidy(state_fit) %>%
+      filter(term == "vehicles")
+    fit_result <- broom::glance(state_fit)
+
+
+    tibble(
+      Intercept = unname(coef(state_fit)[1]),
+      Vehicle_slope = slope_result$estimate,
+      Slope_standard_error = slope_result$std.error,
+      Slope_p_value = slope_result$p.value,
+      R_squared = fit_result$r.squared,
+      Observations = nrow(.x)
+    )
+  }) %>%
+  ungroup()
+
+
+
+
+print(top_state_vehicle_lm_results)
+```
+
+
+
+
+# Multiple Linear Models
+
+
+```{r linear-regression}
+# Model the total bird count while accounting for survey year.
+fit <- lm(
+  birds ~ vehicles + noisy_stops + factor(Year),
+  data = bird_data_clean
+)
+
+
+
+
+summary(fit)
+```
+
+
+
+
+```{r first-model-partial-anova}
+# Partial F tests compare the full model with a reduced model that omits one
+# predictor. Thus each test controls for the other predictor and survey year,
+# unlike sequential (Type I) ANOVA, whose result depends on term order.
+fit_without_vehicles <- update(fit, . ~ . - vehicles)
+fit_without_noisy_stops <- update(fit, . ~ . - noisy_stops)
+
+
+
+
+partial_anova_row <- function(reduced_fit, term_name, full_fit) {
+  full_rss <- deviance(full_fit)
+  reduced_rss <- deviance(reduced_fit)
+  numerator_df <- df.residual(reduced_fit) - df.residual(full_fit)
+  denominator_df <- df.residual(full_fit)
+  term_sum_squares <- reduced_rss - full_rss
+  f_statistic <- (term_sum_squares / numerator_df) /
+    (full_rss / denominator_df)
+
+
+  tibble(
+    Predictor = term_name,
+    Sum_Squares = term_sum_squares,
+    Df = numerator_df,
+    F_statistic = f_statistic,
+    P_value = pf(
+      f_statistic,
+      df1 = numerator_df,
+      df2 = denominator_df,
+      lower.tail = FALSE
+    ),
+    Partial_eta_squared = term_sum_squares /
+      (term_sum_squares + full_rss)
+  )
+}
+
+
+
+
+first_model_anova <- bind_rows(
+  partial_anova_row(fit_without_vehicles, "vehicles", fit),
+  partial_anova_row(fit_without_noisy_stops, "noisy_stops", fit)
+) %>%
+  mutate(
+    Significant_at_0.05 = P_value < 0.05
+  )
+
+
+
+
+cat(
+  "\nPARTIAL ANOVA FOR THE FIRST MULTIPLE LINEAR REGRESSION\n",
+  "Full model: birds ~ vehicles + noisy_stops + factor(Year)\n",
+  "Each test controls for the other predictor and Year.\n",
+  strrep("-", 88),
+  "\n",
+  sprintf(
+    "%-14s %4s %16s %12s %14s\n",
+    "Predictor", "Df", "Sum of Squares", "F statistic", "p-value"
+  ),
+  strrep("-", 88),
+  "\n",
+  sep = ""
+)
+
+
+
+
+for (i in seq_len(nrow(first_model_anova))) {
+  cat(
+    sprintf(
+      "%-14s %4d %16.2f %12.3f %14.3e \n",
+      first_model_anova$Predictor[i],
+      first_model_anova$Df[i],
+      first_model_anova$Sum_Squares[i],
+      first_model_anova$F_statistic[i],
+      first_model_anova$P_value[i]
+    )
+  )
+}
+
+
+
+
+cat(
+  strrep("-", 88),
+  "\nSignificance level: alpha = 0.05\n",
+  sep = ""
+)
+
+
+
+
+for (i in seq_len(nrow(first_model_anova))) {
+  significance_text <- if (
+    first_model_anova$Significant_at_0.05[i]
+  ) {
+    "statistically significant"
+  } else {
+    "not statistically significant"
+  }
+
+
+  cat(
+    sprintf(
+      "Conclusion for %s: %s after controlling for Year and the other predictor.\n",
+      first_model_anova$Predictor[i],
+      significance_text
+    )
+  )
+}
+
+
+
+
+cat("\n")
+```
+
+
+
+
+
+
+```{r yearly-data-point-counts}
+# One data point is one matched route survey (one RouteDataID). Comparing the
+# row count with unique RouteDataIDs also reveals any accidental duplicates.
+counts_before_cleaning <- bird_data %>%
+  filter(Year >= 1998) %>%
+  group_by(Year) %>%
+  summarise(
+    Points_before_cleaning = n(),
+    Unique_route_surveys_before = n_distinct(RouteDataID),
+    .groups = "drop"
+  )
+
+
+
+
+counts_after_cleaning <- bird_data_clean %>%
+  group_by(Year) %>%
+  summarise(
+    Points_after_cleaning = n(),
+    Unique_route_surveys_after = n_distinct(RouteDataID),
+    .groups = "drop"
+  )
+
+
+
+
+yearly_point_counts <- counts_before_cleaning %>%
+  full_join(counts_after_cleaning, by = "Year") %>%
+  mutate(
+    across(-Year, ~ replace_na(.x, 0L)),
+    Points_removed = Points_before_cleaning - Points_after_cleaning,
+    Duplicate_rows_after = Points_after_cleaning - Unique_route_surveys_after
+  ) %>%
+  arrange(Year)
+
+
+
+
+# Full annual table; the second output makes the recent years easy to inspect.
+yearly_point_counts
+yearly_point_counts %>% filter(Year %in% 2022:2024)
+```
+
+
+
+
+```{r two-dimensional-model-effects-2022-2024, fig.width=11, fig.height=5}
+# Show the two partial effects from the first model for 2022-2024. Points and
+# fitted lines from the same year share a color. In each panel, the predictor
+# not shown on the x-axis is held at its pooled 2022-2024 median.
+effect_years <- 2022:2024
+effect_colors <- c(
+  "2022" = "#0072B2",
+  "2023" = "#E69F00",
+  "2024" = "#009E73"
+)
+
+
+
+
+effect_year_data <- bird_data_clean %>%
+  filter(Year %in% effect_years) %>%
+  drop_na(birds, vehicles, noisy_stops)
+
+
+
+
+missing_effect_years <- setdiff(effect_years, unique(effect_year_data$Year))
+if (length(missing_effect_years) > 0) {
+  stop(
+    "No complete observations are available for: ",
+    paste(missing_effect_years, collapse = ", ")
+  )
+}
+
+
+
+
+# Use the same held-constant values and plotting ranges for all three years so
+# differences between their fitted lines are directly comparable.
+median_vehicles <- median(effect_year_data$vehicles)
+median_noisy_stops <- median(effect_year_data$noisy_stops)
+
+
+
+
+# Restrict the vehicle axis to its central 96% so extreme traffic values do not
+# compress the portion of the plot containing most observations.
+vehicle_limits <- quantile(
+  effect_year_data$vehicles,
+  probs = c(0.02, 0.98),
+  na.rm = TRUE
+)
+
+
+
+
+effect_predictions <- map_dfr(effect_years, function(plot_year) {
+  noisy_effect <- tibble(
+    Panel = "Effect of noisy stops",
+    x_value = seq(
+      min(effect_year_data$noisy_stops),
+      max(effect_year_data$noisy_stops),
+      length.out = 100
+    ),
+    noisy_stops = x_value,
+    vehicles = median_vehicles,
+    Year = plot_year
+  )
+
+
+  vehicle_effect <- tibble(
+    Panel = "Effect of vehicles",
+    x_value = seq(vehicle_limits[1], vehicle_limits[2], length.out = 100),
+    noisy_stops = median_noisy_stops,
+    vehicles = x_value,
+    Year = plot_year
+  )
+
+
+  bind_rows(noisy_effect, vehicle_effect)
+}) %>%
+  mutate(
+    predicted_birds = predict(fit, newdata = .),
+    Year = factor(Year, levels = effect_years)
+  )
+
+
+
+
+effect_observations <- effect_year_data %>%
+  select(Year, birds, noisy_stops, vehicles) %>%
+  pivot_longer(
+    cols = c(noisy_stops, vehicles),
+    names_to = "Panel",
+    values_to = "x_value"
+  ) %>%
+  mutate(
+    Panel = recode(
+      Panel,
+      noisy_stops = "Noisy stops",
+      vehicles = "Vehicles"
+    ),
+    Year = factor(Year, levels = effect_years)
+  ) %>%
+  filter(
+    Panel != "Vehicles" |
+      between(x_value, vehicle_limits[1], vehicle_limits[2])
+  )
+
+
+
+
+ggplot() +
+  geom_point(
+    data = effect_observations,
+    aes(x = x_value, y = birds, color = Year),
+    alpha = 0.18,
+    size = 1
+  ) +
+  geom_line(
+    data = effect_predictions,
+    aes(x = x_value, y = predicted_birds, color = Year),
+    linewidth = 1.2
+  ) +
+  facet_wrap(
+    ~ Panel,
+    scales = "free_x",
+    strip.position = "bottom"
+  ) +
+  scale_color_manual(values = effect_colors) +
+  labs(
+    title = "Modeled Effects on Bird Count, 2022-2024",
+    subtitle = paste0(
+      "Points are observations and lines are predictions from the first ",
+      "linear model; the other predictor is held at its pooled median"
+    ),
+    x = NULL,
+    y = "Bird count",
+    color = "Year"
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(
+    strip.placement = "outside",
+    strip.background = element_blank()
+  )
+
+
+```
+
+
+
+
+
+
+
+
+```{r linear-regression-controlled}
+# Add state and start temperature as controls, since both habitat (state)
+# and weather can independently affect how many birds are detected.
+fit_controlled <- lm(
+  birds ~ vehicles + noisy_stops + start_temp_f + state_name + factor(Year),
+  data = bird_data_clean
+)
+
+
+
+
+summary(fit_controlled)
+```
+
+
+
+
+```{r quality-filtered-regression}
+# RunType == 1 marks surveys that met all official BBS date/time/weather/
+# route-completion criteria (see RunType.pdf). Re-fitting on just this subset
+# checks whether the noise-bird relationship holds up in the highest-quality data.
+fit_quality <- lm(
+  birds ~ vehicles + noisy_stops + factor(Year),
+  data = bird_data_clean %>% filter(RunType == 1)
+)
+
+
+
+
+summary(fit_quality)
+```
+
+
+
+
+```{r random-forest}
+# A random forest doesn't assume the linear, additive relationship our
+# regression models do — it can pick up interactions (e.g. "noise matters
+# more in some states than others") automatically. We compare it here as a
+# robustness check: does a more flexible model still rank noisy_stops as an
+# important predictor of bird counts?
+set.seed(42)
+
+
+
+
+rf_data <- bird_data_clean %>%
+  filter(!is.na(start_temp_f), !is.na(state_name)) %>%
+  mutate(
+    Year = factor(Year),
+    state_name = factor(state_name)
+  ) %>%
+  select(birds, vehicles, noisy_stops, start_temp_f, state_name, Year)
+
+
+
+
+rf_fit <- ranger(
+  birds ~ vehicles + noisy_stops + start_temp_f + state_name + Year,
+  data = rf_data,
+  num.trees = 500,
+  importance = "permutation",
+  seed = 42
+)
+
+
+
+
+rf_fit
+
+
+
+
+# R-squared, for a direct comparison against the linear models above.
+cat("Random forest R-squared (OOB):", round(rf_fit$r.squared, 4), "\n")
+```
+
+
+
+
+```{r random-forest-importance, fig.width=8, fig.height=5}
+# Permutation importance: how much worse the model's predictions get when
+# each variable is randomly shuffled. Higher = more important to the model.
+importance_df <- tibble::enframe(
+  ranger::importance(rf_fit),
+  name = "variable",
+  value = "importance"
+) %>%
+  arrange(importance)
+
+
+
+
+ggplot(importance_df, aes(x = reorder(variable, importance), y = importance)) +
+  geom_col(fill = "darkseagreen4") +
+  coord_flip() +
+  labs(
+    title = "Random Forest Variable Importance for Predicting Bird Counts",
+    x = NULL,
+    y = "Permutation Importance"
+  ) +
+  theme_minimal()
+```
+
+
+
+
+```{r mixed-effects-model}
+# The random forest showed state explains far more variance than any other
+# variable. A mixed-effects model handles this properly: instead of treating
+# every state as its own fixed predictor (49 extra coefficients, as in
+# linear-regression-controlled), it treats state as a random effect —
+# essentially "give each state its own baseline bird count, then estimate
+# one shared effect of noise/vehicles/temperature across all of them."
+# This directly answers: does noise still matter WITHIN a typical state,
+# once each state's own baseline is accounted for?
+fit_mixed <- lmer(
+  birds ~ vehicles + noisy_stops + start_temp_f + (1 | state_name) + (1 | Year),
+  data = bird_data_clean %>% filter(!is.na(state_name), !is.na(start_temp_f))
+)
+
+
+
+
+summary(fit_mixed)
+```
+
+
+
+
+```{r negative-binomial-model}
+# Bird counts are non-negative, right-skewed integers — not the kind of
+# data ordinary linear regression (lm) is designed for. Negative binomial
+# regression is built for exactly this kind of overdispersed count data,
+# and is the more statistically appropriate model for this outcome.
+fit_nb <- MASS::glm.nb(
+  birds ~ vehicles + noisy_stops + start_temp_f + state_name + factor(Year),
+  data = bird_data_clean %>% filter(!is.na(state_name), !is.na(start_temp_f))
+)
+
+
+
+
+summary(fit_nb)
+
+
+
+
+# Coefficients from glm.nb are on the log scale. Exponentiating noisy_stops
+# gives a directly interpretable multiplier: the estimated % change in
+# expected bird count per additional noisy stop.
+cat(
+  "Estimated multiplicative effect of one additional noisy stop on expected birds:",
+  round(exp(coef(fit_nb)["noisy_stops"]), 4),
+  "\n"
+)
+```
+
+
+
+
+
+```{r routes-per-year, fig.width=10, fig.height=4}
+# Check whether unusual years in the histogram (e.g. 1997) reflect more birds
+# or simply more/fewer routes surveyed that year.
+routes_per_year <- bird_data_clean %>%
+  count(Year, name = "routes_surveyed")
+
+
+
+
+ggplot(routes_per_year, aes(x = Year, y = routes_surveyed)) +
+  geom_col(fill = "steelblue") +
+  labs(
+    title = "Number of Routes Surveyed per Year",
+    x = NULL,
+    y = "Routes Surveyed"
+  ) +
+  theme_minimal()
+
+
+
+
+routes_per_year %>% arrange(desc(routes_surveyed)) %>% head(5)
+```
+
+
+
+
+```{r histogram, fig.width=14, fig.height=12}
+bird_data_clean %>%
+  ggplot(aes(x = birds, fill = noise_level)) +
+  geom_histogram(
+    bins = 20,
+    position = "identity",
+    alpha = 0.6
+  ) +
+  facet_wrap(~ Year) +
+  scale_x_continuous(labels = scales::comma) +
+  labs(
+    title = "Total Bird Counts per Route Across U.S. States by Year and Noise Level",
+    x = "Birds Observed per Route",
+    y = "Number of Route Surveys",
+    fill = "Excessive Noise"
+  ) +
+  theme_minimal()
+```
+
+
+
+
+```{r state-summary}
+# Fit a separate noise-birds correlation for each state so the strength and
+# direction of the relationship can be compared across the country.
+state_correlations <- bird_data_clean %>%
+  filter(!is.na(state_name)) %>%
+  group_by(state_name, state_abb) %>%
+  filter(n() >= 10) %>% # skip states with too few surveys to trust a correlation
+  summarise(
+    correlation = cor(noisy_stops, birds, use = "complete.obs"),
+    routes_surveyed = n(),
+    mean_birds = mean(birds),
+    .groups = "drop"
+  ) %>%
+  arrange(correlation)
+
+
+
+
+state_correlations
+```
+
+
+
+
+```{r state-summary-quality, fig.width=10, fig.height=12}
+# Same state-level correlations, but restricted to RunType == 1 (official
+# quality) surveys only, as a check on whether the pattern above holds up
+# once low-quality survey runs are excluded.
+state_correlations_quality <- bird_data_clean %>%
+  filter(!is.na(state_name), RunType == 1) %>%
+  group_by(state_name, state_abb) %>%
+  filter(n() >= 10) %>%
+  summarise(
+    correlation = cor(noisy_stops, birds, use = "complete.obs"),
+    routes_surveyed = n(),
+    .groups = "drop"
+  ) %>%
+  arrange(correlation)
+
+
+
+
+ggplot(
+  state_correlations_quality,
+  aes(x = reorder(state_name, correlation), y = correlation, fill = correlation)
+) +
+  geom_col() +
+  coord_flip() +
+  scale_fill_viridis_c() +
+  labs(
+    title = "Correlation Between Noisy Stops and Bird Counts by State (Quality-Filtered)",
+    subtitle = "RunType == 1 surveys only",
+    x = NULL,
+    y = "Correlation (Noisy Stops vs. Birds Observed)",
+    fill = "Correlation"
+  ) +
+  theme_minimal()
+```
+
+
+
+
+```{r state-bar-chart, fig.width=10, fig.height=12}
+# Sorted bar chart: which states show the strongest positive or negative
+# noise-bird relationship?
+ggplot(
+  state_correlations,
+  aes(x = reorder(state_name, correlation), y = correlation, fill = correlation)
+) +
+  geom_col() +
+  coord_flip() +
+  scale_fill_viridis_c() +
+  labs(
+    title = "Correlation Between Noisy Stops and Bird Counts by State",
+    x = NULL,
+    y = "Correlation (Noisy Stops vs. Birds Observed)",
+    fill = "Correlation"
+  ) +
+  theme_minimal()
+```
+
+
+
+
+```{r state-map, fig.width=10, fig.height=6}
+# Choropleth version of the same state-level correlations.
+plot_usmap(
+  data = state_correlations %>% rename(state = state_abb),
+  values = "correlation",
+  color = "white"
+) +
+  scale_fill_viridis_c(name = "Correlation") +
+  labs(title = "Noise-Bird Correlation by State") +
+  theme(legend.position = "right")
+```
+
+
+
+
+```{r temperature-check, fig.width=10, fig.height=5}
+# "A few other things": check whether start temperature also relates to how
+# many birds are detected, since cooler/warmer mornings can affect bird activity.
+bird_data_clean %>%
+  filter(!is.na(start_temp_f)) %>%
+  ggplot(aes(x = start_temp_f, y = birds)) +
+  geom_point(alpha = 0.04, size = 0.8) +
+  geom_smooth(method = "lm", color = "firebrick") +
+  labs(
+    title = "Start Temperature and Bird Counts per Route",
+    x = "Start Temperature (\u00b0F)",
+    y = "Birds Observed per Route"
+  ) +
+  theme_minimal()
+```
+
+
+
+
+## Does region change the vehicle-bird relationship?
+
+The random forest identified `state_name` as its most important predictor.
+That does not mean state boundaries cause differences in bird counts. State
+can represent broader regional differences in habitat, climate, development,
+and bird communities. The analysis below groups states into the four U.S.
+Census regions and tests whether the relationship between vehicle activity
+and bird counts changes by region.
+
+
+
+
+```{r regional-vehicle-interaction, fig.width=10, fig.height=6}
+region_lookup <- tibble(
+  state_name = state.name,
+  region = state.region
+)
+
+
+
+
+region_interaction_data <- bird_data_clean %>%
+  filter(Year %in% 2022:2024) %>%
+  inner_join(region_lookup, by = "state_name") %>%
+  filter(
+    complete.cases(
+      birds,
+      vehicles,
+      noisy_stops,
+      start_temp_f,
+      Year,
+      region
+    )
+  ) %>%
+  mutate(
+    region = recode(region, "North Central" = "Midwest"),
+    region = factor(
+      region,
+      levels = c("Northeast", "Midwest", "South", "West")
+    )
+  )
+
+
+
+
+# The additive model allows regions to have different baseline bird counts.
+region_additive_model <- lm(
+  birds ~ vehicles + region + noisy_stops +
+    start_temp_f + factor(Year),
+  data = region_interaction_data
+)
+
+
+
+
+# The interaction model also allows the vehicle slope to differ by region.
+region_interaction_model <- lm(
+  birds ~ vehicles * region + noisy_stops +
+    start_temp_f + factor(Year),
+  data = region_interaction_data
+)
+
+
+
+
+# A small p-value for the model comparison indicates that the regional
+# vehicle slopes collectively improve the model.
+region_interaction_test <- anova(
+  region_additive_model,
+  region_interaction_model
+)
+
+
+
+
+region_interaction_test
+
+
+
+
+# Plot adjusted predictions across a common, representative vehicle range.
+# The upper 5% of vehicle counts are omitted from the display so a few extreme
+# routes do not compress the main pattern; all observations remain in the model.
+regional_prediction_grid <- tidyr::expand_grid(
+  vehicles = seq(
+    0,
+    quantile(region_interaction_data$vehicles, 0.95),
+    length.out = 100
+  ),
+  region = levels(region_interaction_data$region),
+  noisy_stops = median(region_interaction_data$noisy_stops),
+  start_temp_f = median(region_interaction_data$start_temp_f),
+  Year = max(region_interaction_data$Year)
+)
+
+
+
+
+regional_prediction_intervals <- predict(
+  region_interaction_model,
+  newdata = regional_prediction_grid,
+  interval = "confidence"
+)
+
+
+
+
+regional_predictions <- bind_cols(
+  regional_prediction_grid,
+  as_tibble(regional_prediction_intervals)
+)
+
+
+
+
+ggplot(
+  regional_predictions,
+  aes(
+    x = vehicles,
+    y = fit,
+    color = region,
+    fill = region
+  )
+) +
+  geom_ribbon(
+    aes(ymin = lwr, ymax = upr),
+    alpha = 0.12,
+    color = NA
+  ) +
+  geom_line(linewidth = 1.2) +
+  scale_color_viridis_d(end = 0.9) +
+  scale_fill_viridis_d(end = 0.9) +
+  scale_x_continuous(labels = scales::comma) +
+  scale_y_continuous(labels = scales::comma) +
+  labs(
+    title = "Does Region Change the Vehicle-Bird Relationship?",
+    subtitle = paste0(
+      "Adjusted predictions for 2024 using 2022-2024 data; ",
+      "noise and temperature held at their medians"
+    ),
+    x = "Vehicles Recorded per Survey Route",
+    y = "Predicted Bird Count per Route",
+    color = "U.S. region",
+    fill = "U.S. region",
+    caption = paste0(
+      "Different line heights show regional baseline differences; ",
+      "different slopes indicate a vehicle-by-region interaction."
+    )
+  ) +
+  theme_minimal(base_size = 12)
+```
+
+
+
+# Additional EDA and Route-Level Analysis
+
+## Log-transform bird counts and attach route characteristics
+
+Bird counts are nonnegative and right-skewed, so the analyses below use
+`log(1 + birds)`. The logarithm reduces the influence of unusually large
+counts while retaining routes where zero birds were observed.
+
+`RouteDataID` identifies one survey event, not the same physical route across
+years. A stable route is identified by the combination of `StateNum` and
+`Route`. The local `Routes.csv` file supplies latitude, longitude, ecological
+stratum, Bird Conservation Region (`BCR`), and route type for that location.
+
+
+
+
+```{r route-characteristics-and-log-outcome}
+route_characteristics <- read.csv(
+  "datasets/Routes.csv",
+  strip.white = TRUE
+) %>%
+  filter(CountryNum == 840) %>%
+  select(
+    StateNum,
+    Route,
+    RouteName,
+    Latitude,
+    Longitude,
+    Stratum,
+    BCR,
+    RouteTypeID
+  ) %>%
+  distinct(StateNum, Route, .keep_all = TRUE)
+
+
+
+
+# Recover the stable route number for each annual RouteDataID.
+route_id_crosswalk <- vehicle_raw %>%
+  filter(CountryNum == 840) %>%
+  select(RouteDataID, StateNum, Route) %>%
+  distinct()
+
+
+
+
+route_analysis_data <- bird_data_clean %>%
+  left_join(
+    route_id_crosswalk,
+    by = c("RouteDataID", "StateNum")
+  ) %>%
+  left_join(
+    route_characteristics,
+    by = c("StateNum", "Route")
+  ) %>%
+  left_join(region_lookup, by = "state_name") %>%
+  mutate(
+    region = recode(region, "North Central" = "Midwest"),
+    region = factor(
+      region,
+      levels = c("Northeast", "Midwest", "South", "West")
+    ),
+    route_key = interaction(StateNum, Route, drop = TRUE),
+    log_birds = log1p(birds),
+    log_vehicles = log1p(vehicles),
+    Year = factor(Year),
+    BCR = factor(BCR),
+    Stratum = factor(Stratum),
+    RouteTypeID = factor(RouteTypeID)
+  )
+
+
+
+
+route_characteristic_coverage <- route_analysis_data %>%
+  summarise(
+    cleaned_surveys = n(),
+    surveys_with_coordinates = sum(
+      complete.cases(Latitude, Longitude)
+    ),
+    physical_routes = n_distinct(route_key)
+  )
+
+
+
+
+route_characteristic_coverage
+```
+
+
+
+
+## Original and logged bird-count distributions
+
+
+
+
+```{r logged-bird-count-eda, fig.width=11, fig.height=5}
+bird_count_scale_data <- bind_rows(
+  route_analysis_data %>%
+    transmute(
+      scale = "Original bird count",
+      value = birds
+    ),
+  route_analysis_data %>%
+    transmute(
+      scale = "log(1 + bird count)",
+      value = log_birds
+    )
+) %>%
+  mutate(
+    scale = factor(
+      scale,
+      levels = c(
+        "Original bird count",
+        "log(1 + bird count)"
+      )
+    )
+  )
+
+
+
+
+ggplot(bird_count_scale_data, aes(x = value, fill = scale)) +
+  geom_histogram(
+    bins = 35,
+    color = "white",
+    alpha = 0.85
+  ) +
+  facet_wrap(~ scale, scales = "free_x") +
+  scale_fill_viridis_d(end = 0.85, guide = "none") +
+  scale_y_continuous(labels = scales::comma) +
+  labs(
+    title = "Bird Counts Before and After the Log Transformation",
+    subtitle = "The log scale compresses the long right tail of route-level counts",
+    x = NULL,
+    y = "Number of Route Surveys"
+  ) +
+  theme_minimal(base_size = 12)
+```
+
+
+
+
+## Logged bird counts by region
+
+This box plot provides geographic context. Differences between regions may
+reflect habitat, climate, development, and bird-community composition; they
+should not be interpreted as effects caused by region labels.
+
+
+
+
+```{r logged-birds-region-boxplot, fig.width=9, fig.height=6}
+region_colors <- c(
+  "Northeast" = "#440154",
+  "Midwest" = "#31688E",
+  "South" = "#35B779",
+  "West" = "#FDE725"
+)
+
+
+
+
+ggplot(
+  route_analysis_data %>% filter(!is.na(region)),
+  aes(x = region, y = log_birds, fill = region)
+) +
+  geom_boxplot(
+    width = 0.68,
+    alpha = 0.85,
+    outlier.alpha = 0.08
+  ) +
+  scale_fill_manual(values = region_colors, guide = "none") +
+  labs(
+    title = "Logged Bird Counts by U.S. Region",
+    subtitle = "Each observation is one cleaned route survey from 1998 onward",
+    x = "U.S. Region",
+    y = "log(1 + Bird Count)"
+  ) +
+  theme_minimal(base_size = 12)
+```
+
+
+
+
+## Which measured variables are most important?
+
+The expanded random forest adds the route characteristics available locally.
+`RouteDataID` is deliberately excluded: treating nearly every survey ID as a
+factor would create thousands of categories and would mostly memorize the
+sample. State is also omitted from this model so that region, coordinates,
+`BCR`, and ecological stratum can represent geographic context more directly.
+
+
+
+
+```{r expanded-route-random-forest, fig.width=9, fig.height=6}
+expanded_rf_data <- route_analysis_data %>%
+  filter(
+    complete.cases(
+      log_birds,
+      log_vehicles,
+      noisy_stops,
+      start_temp_f,
+      Latitude,
+      Longitude,
+      BCR,
+      Stratum,
+      RouteTypeID,
+      region,
+      Year
+    )
+  ) %>%
+  select(
+    log_birds,
+    log_vehicles,
+    noisy_stops,
+    start_temp_f,
+    Latitude,
+    Longitude,
+    BCR,
+    Stratum,
+    RouteTypeID,
+    region,
+    Year
+  )
+
+
+
+
+set.seed(42)
+expanded_rf_fit <- ranger(
+  log_birds ~ log_vehicles + noisy_stops + start_temp_f +
+    Latitude + Longitude + BCR + Stratum +
+    RouteTypeID + region + Year,
+  data = expanded_rf_data,
+  num.trees = 500,
+  importance = "permutation",
+  seed = 42
+)
+
+
+
+
+expanded_importance_df <- tibble::enframe(
+  ranger::importance(expanded_rf_fit),
+  name = "variable",
+  value = "importance"
+) %>%
+  arrange(importance)
+
+
+
+
+expanded_importance_df
+
+
+
+
+ggplot(
+  expanded_importance_df,
+  aes(
+    x = reorder(variable, importance),
+    y = importance,
+    fill = importance
+  )
+) +
+  geom_col() +
+  coord_flip() +
+  scale_fill_viridis_c(guide = "none") +
+  labs(
+    title = "Expanded Random Forest Variable Importance",
+    subtitle = "Outcome: log(1 + bird count); route ID is not included",
+    x = NULL,
+    y = "Permutation Importance"
+  ) +
+  theme_minimal(base_size = 12)
+```
+
+
+
+
+## Within-route vehicle effect using demeaning
+
+Adding a factor for every route would require thousands of coefficients.
+Instead, the data are demeaned within each physical route. Every value becomes
+its deviation from that route's own long-run average. This removes all
+unchanging route characteristics—including state, region, average habitat,
+and fixed geography—without estimating a separate route coefficient.
+
+The resulting vehicle coefficient answers:
+
+> In years when a given route has more vehicles than usual, does that same
+> route also have a different logged bird count than usual?
+
+
+
+
+```{r demeaned-within-route-model, fig.width=9, fig.height=6}
+within_route_data <- route_analysis_data %>%
+  filter(
+    complete.cases(
+      log_birds,
+      vehicles,
+      noisy_stops,
+      start_temp_f,
+      Year,
+      route_key
+    )
+  ) %>%
+  group_by(route_key) %>%
+  filter(n() >= 2) %>%
+  mutate(
+    log_birds_deviation = log_birds - mean(log_birds),
+    vehicles_deviation = vehicles - mean(vehicles),
+    noisy_stops_deviation = noisy_stops - mean(noisy_stops),
+    temperature_deviation = start_temp_f - mean(start_temp_f)
+  ) %>%
+  ungroup()
+
+
+
+
+route_demeaned_model <- lm(
+  log_birds_deviation ~ vehicles_deviation +
+    noisy_stops_deviation + temperature_deviation +
+    Year,
+  data = within_route_data
+)
+
+
+
+
+route_demeaned_vehicle_result <- broom::tidy(
+  route_demeaned_model,
+  conf.int = TRUE
+) %>%
+  filter(term == "vehicles_deviation") %>%
+  mutate(
+    approximate_percent_change_per_vehicle =
+      100 * (exp(estimate) - 1)
+  )
+
+
+
+
+route_demeaned_vehicle_result
+
+
+
+
+vehicle_deviation_limits <- quantile(
+  within_route_data$vehicles_deviation,
+  c(0.01, 0.99)
+)
+
+
+
+
+ggplot(
+  within_route_data,
+  aes(
+    x = vehicles_deviation,
+    y = log_birds_deviation
+  )
+) +
+  geom_point(
+    color = "#31688E",
+    alpha = 0.06,
+    size = 0.7
+  ) +
+  geom_smooth(
+    method = "lm",
+    formula = y ~ x,
+    color = "#35B779",
+    fill = "#FDE725",
+    linewidth = 1,
+    se = TRUE
+  ) +
+  coord_cartesian(xlim = vehicle_deviation_limits) +
+  labs(
+    title = "Within-Route Vehicle Effect on Logged Bird Counts",
+    subtitle = paste0(
+      "Both axes are deviations from each physical route's own average; ",
+      "the model also controls for noise, temperature, and year"
+    ),
+    x = "Vehicles Above or Below the Route's Average",
+    y = "Logged Bird Count Above or Below the Route's Average",
+    caption = paste0(
+      "Route demeaning removes fixed state and route differences. ",
+      "The relationship remains observational, not causal."
+    )
+  ) +
+  theme_minimal(base_size = 12)
+```
+
+
+
+
+## Census location characteristics: required next data merge
+
+The local files contain route coordinates and ecological characteristics, but
+they do **not** contain Census tract identifiers or Census demographic
+variables. `StateNum` alone is too broad for a route-level Census merge.
+A valid extension should:
+
+1. Spatially match each route's latitude and longitude to a Census tract or
+   county GEOID.
+2. Download ACS characteristics for that GEOID, such as population density,
+   median household income, urbanization, commuting patterns, and vehicle
+   availability.
+3. Join those characteristics to `route_analysis_data` by GEOID.
+4. Refit the expanded random forest and within-route model.
+
+No Census values are generated or imputed here because no Census dataset is
+currently present in the local `datasets` folder. The following table is the
+merge-ready route-location crosswalk that a tract or county file would use.
+
+
+
+
+```{r census-merge-ready-route-crosswalk}
+census_merge_ready_routes <- route_characteristics %>%
+  transmute(
+    StateNum,
+    Route,
+    RouteName,
+    Latitude,
+    Longitude,
+    BCR,
+    Stratum
+  )
+
+
+
+
+head(census_merge_ready_routes, 10)
+```
+
+
+
+
+## Predictive model comparison
+
+The comparison below refits each model using the same `log(1 + bird count)`
+outcome and the same complete observations. Entire physical routes, rather
+than individual survey-years, are assigned to either training or testing so
+information from one route cannot appear in both sets.
+
+
+
+
+```{r comparable-model-test, fig.width=9, fig.height=6}
+model_comparison_data <- route_analysis_data %>%
+  filter(
+    complete.cases(
+      log_birds,
+      log_vehicles,
+      noisy_stops,
+      start_temp_f,
+      Latitude,
+      Longitude,
+      BCR,
+      Stratum,
+      RouteTypeID,
+      region,
+      Year,
+      route_key
+    )
+  )
+
+
+
+
+set.seed(2024)
+comparison_routes <- unique(model_comparison_data$route_key)
+training_routes <- sample(
+  comparison_routes,
+  size = floor(0.80 * length(comparison_routes))
+)
+
+
+
+
+comparison_train <- model_comparison_data %>%
+  filter(route_key %in% training_routes)
+
+
+
+
+comparison_test <- model_comparison_data %>%
+  filter(!route_key %in% training_routes)
+
+
+
+
+baseline_prediction <- rep(
+  mean(comparison_train$log_birds),
+  nrow(comparison_test)
+)
+
+
+
+
+automotive_linear_model <- lm(
+  log_birds ~ log_vehicles + noisy_stops +
+    start_temp_f + Year,
+  data = comparison_train
+)
+
+
+
+
+geographic_linear_model <- lm(
+  log_birds ~ log_vehicles + noisy_stops +
+    start_temp_f + Latitude + Longitude +
+    BCR + Stratum + RouteTypeID + region + Year,
+  data = comparison_train
+)
+
+
+
+
+regional_interaction_comparison_model <- lm(
+  log_birds ~ log_vehicles * region + noisy_stops +
+    start_temp_f + Latitude + Longitude +
+    BCR + Stratum + RouteTypeID + Year,
+  data = comparison_train
+)
+
+
+
+
+set.seed(2024)
+comparison_random_forest <- ranger(
+  log_birds ~ log_vehicles + noisy_stops +
+    start_temp_f + Latitude + Longitude +
+    BCR + Stratum + RouteTypeID + region + Year,
+  data = comparison_train,
+  num.trees = 300,
+  seed = 2024
+)
+
+
+
+
+comparison_predictions <- list(
+  "Mean-only baseline" = baseline_prediction,
+  "Automotive linear model" = predict(
+    automotive_linear_model,
+    newdata = comparison_test
+  ),
+  "Geographic linear model" = predict(
+    geographic_linear_model,
+    newdata = comparison_test
+  ),
+  "Vehicle-by-region linear model" = predict(
+    regional_interaction_comparison_model,
+    newdata = comparison_test
+  ),
+  "Geographic random forest" = predict(
+    comparison_random_forest,
+    data = comparison_test
+  )$predictions
+)
+
+
+
+
+comparison_metrics <- function(model_name, predicted_values) {
+  actual_values <- comparison_test$log_birds
+
+  tibble(
+    Model = model_name,
+    Test_routes = n_distinct(comparison_test$route_key),
+    Test_surveys = length(actual_values),
+    RMSE = sqrt(mean((actual_values - predicted_values)^2)),
+    MAE = mean(abs(actual_values - predicted_values)),
+    R_squared = 1 -
+      sum((actual_values - predicted_values)^2) /
+      sum((actual_values - mean(actual_values))^2)
+  )
+}
+
+
+
+
+model_comparison_results <- purrr::imap_dfr(
+  comparison_predictions,
+  ~ comparison_metrics(.y, .x)
+) %>%
+  arrange(RMSE)
+
+
+
+
+model_comparison_results
+
+
+
+
+ggplot(
+  model_comparison_results,
+  aes(
+    x = reorder(Model, R_squared),
+    y = R_squared,
+    fill = R_squared
+  )
+) +
+  geom_col(width = 0.72) +
+  coord_flip() +
+  geom_text(
+    aes(label = sprintf("%.3f", R_squared)),
+    hjust = -0.12,
+    size = 3.8
+  ) +
+  scale_fill_viridis_c(guide = "none") +
+  scale_y_continuous(
+    limits = c(
+      min(0, min(model_comparison_results$R_squared)),
+      max(model_comparison_results$R_squared) * 1.12
+    )
+  ) +
+  labs(
+    title = "Held-Out Model Comparison",
+    subtitle = paste0(
+      "Outcome: log(1 + bird count); ",
+      "all surveys from each physical route remain in one split"
+    ),
+    x = NULL,
+    y = expression("Test " * R^2),
+    caption = paste0(
+      "Higher R-squared and lower RMSE/MAE indicate better prediction ",
+      "on routes not used to fit the model."
+    )
+  ) +
+  theme_minimal(base_size = 12)
+```
+
+
+
+# Additional Analyses from the New Code
+
+## Average vehicle and noise activity by year
+
+
+
+
+```{r annual-vehicle-activity, fig.width=10, fig.height=6}
+annual_car_eda <- bird_data_clean %>%
+  group_by(Year) %>%
+  summarise(
+    surveys = n(),
+    mean_cars_per_survey = mean(vehicles),
+    sd_cars_per_survey = sd(vehicles),
+    se_cars_per_survey = sd_cars_per_survey / sqrt(surveys),
+    t_critical = qt(0.975, df = pmax(surveys - 1, 1)),
+    ci_low = mean_cars_per_survey -
+      t_critical * se_cars_per_survey,
+    ci_high = mean_cars_per_survey +
+      t_critical * se_cars_per_survey,
+    .groups = "drop"
+  )
+
+
+
+
+ggplot(
+  annual_car_eda,
+  aes(x = Year, y = mean_cars_per_survey)
+) +
+  geom_ribbon(
+    aes(ymin = ci_low, ymax = ci_high),
+    fill = "#56B4E9",
+    alpha = 0.25
+  ) +
+  geom_line(color = "#0072B2", linewidth = 1) +
+  geom_point(color = "#0072B2", size = 2) +
+  scale_x_continuous(
+    breaks = scales::breaks_pretty(n = 12)
+  ) +
+  labs(
+    title = "Average Number of Vehicles per Survey by Year",
+    subtitle = "Points are annual means; shading is the 95% confidence interval",
+    x = "Year",
+    y = "Mean Vehicles per Route Survey",
+    caption = paste0(
+      "Each survey is one RouteDataID; vehicles are summed ",
+      "across its 50 stops."
+    )
+  ) +
+  theme_minimal(base_size = 12)
+
+
+
+
+annual_car_eda
+```
+
+
+
+
+```{r annual-noise-activity, fig.width=10, fig.height=6}
+annual_noise_eda <- bird_data_clean %>%
+  group_by(Year) %>%
+  summarise(
+    surveys = n(),
+    mean_noise_per_survey = mean(noisy_stops),
+    sd_noise_per_survey = sd(noisy_stops),
+    se_noise_per_survey = sd_noise_per_survey / sqrt(surveys),
+    t_critical = qt(0.975, df = pmax(surveys - 1, 1)),
+    ci_low = mean_noise_per_survey -
+      t_critical * se_noise_per_survey,
+    ci_high = mean_noise_per_survey +
+      t_critical * se_noise_per_survey,
+    .groups = "drop"
+  )
+
+
+
+
+ggplot(
+  annual_noise_eda,
+  aes(x = Year, y = mean_noise_per_survey)
+) +
+  geom_ribbon(
+    aes(ymin = ci_low, ymax = ci_high),
+    fill = "#E69F00",
+    alpha = 0.25
+  ) +
+  geom_line(color = "#D55E00", linewidth = 1) +
+  geom_point(color = "#D55E00", size = 2) +
+  scale_x_continuous(
+    breaks = scales::breaks_pretty(n = 12)
+  ) +
+  labs(
+    title = "Average Number of Noisy Stops per Survey by Year",
+    subtitle = "Points are annual means; shading is the 95% confidence interval",
+    x = "Year",
+    y = "Mean Noisy Stops per Route Survey",
+    caption = paste0(
+      "Each survey is one RouteDataID; noise is the number ",
+      "of its 50 stops marked as noisy."
+    )
+  ) +
+  theme_minimal(base_size = 12)
+
+
+
+
+annual_noise_eda
+```
+
+
+
+
+## Adjusted noise effect from the mixed-effects model
+
+This plot uses the mixed-effects model already fitted above. Vehicles and
+temperature are held at their medians, while the state and year random effects
+are set to zero. The line therefore represents the model's population-level
+noise relationship for a typical state and year.
+
+
+
+
+```{r current-mixed-effects-noise-plot, fig.width=10, fig.height=6}
+mixed_model_data <- model.frame(fit_mixed)
+
+
+
+
+mixed_noise_predictions <- tibble(
+  noisy_stops = seq(
+    quantile(mixed_model_data$noisy_stops, 0.01),
+    quantile(mixed_model_data$noisy_stops, 0.99),
+    length.out = 200
+  ),
+  vehicles = median(mixed_model_data$vehicles),
+  start_temp_f = median(mixed_model_data$start_temp_f),
+  state_name = mixed_model_data$state_name[1],
+  Year = mixed_model_data$Year[1]
+)
+
+
+
+
+fixed_effect_terms <- delete.response(
+  terms(
+    birds ~ vehicles + noisy_stops + start_temp_f
+  )
+)
+
+
+
+
+fixed_effect_matrix <- model.matrix(
+  fixed_effect_terms,
+  data = mixed_noise_predictions
+)
+
+
+
+
+fixed_effect_matrix <- fixed_effect_matrix[
+  ,
+  names(lme4::fixef(fit_mixed)),
+  drop = FALSE
+]
+
+
+
+
+fixed_effect_covariance <- as.matrix(vcov(fit_mixed))
+
+
+
+
+mixed_noise_predictions <- mixed_noise_predictions %>%
+  mutate(
+    predicted_birds = as.numeric(
+      fixed_effect_matrix %*% lme4::fixef(fit_mixed)
+    ),
+    prediction_se = sqrt(
+      rowSums(
+        (fixed_effect_matrix %*% fixed_effect_covariance) *
+          fixed_effect_matrix
+      )
+    ),
+    conf_low = predicted_birds - 1.96 * prediction_se,
+    conf_high = predicted_birds + 1.96 * prediction_se
+  )
+
+
+
+
+ggplot(
+  mixed_noise_predictions,
+  aes(x = noisy_stops, y = predicted_birds)
+) +
+  geom_ribbon(
+    aes(ymin = conf_low, ymax = conf_high),
+    fill = "#56B4E9",
+    alpha = 0.25
+  ) +
+  geom_line(color = "#0072B2", linewidth = 1.2) +
+  labs(
+    title = "Adjusted Noise Effect from the Mixed-Effects Model",
+    subtitle = paste0(
+      "Vehicles and temperature held at their medians; ",
+      "state and year represented by random intercepts"
+    ),
+    x = "Number of Noisy Stops",
+    y = "Predicted Birds per Route",
+    caption = "Blue ribbon: 95% confidence interval for the fixed-effect mean"
+  ) +
+  theme_minimal(base_size = 12)
+```
+
+
+
+
+## Adjusted effects from the negative-binomial model
+
+The three curves below use the negative-binomial model already fitted in this
+report. Each curve changes one predictor while holding the other continuous
+predictors at their medians and holding state and year at their most common
+observed values.
+
+
+
+
+```{r current-negative-binomial-effect-plots, fig.width=12, fig.height=5}
+nb_model_data <- bird_data_clean %>%
+  filter(
+    complete.cases(
+      birds,
+      vehicles,
+      noisy_stops,
+      start_temp_f,
+      state_name,
+      Year
+    )
+  )
+
+
+
+
+nb_reference_state <- names(
+  sort(table(nb_model_data$state_name), decreasing = TRUE)
+)[1]
+
+
+
+
+nb_reference_year <- as.numeric(
+  names(sort(table(nb_model_data$Year), decreasing = TRUE))[1]
+)
+
+
+
+
+nb_reference_values <- nb_model_data %>%
+  summarise(
+    vehicles = median(vehicles),
+    noisy_stops = median(noisy_stops),
+    start_temp_f = median(start_temp_f)
+  )
+
+
+
+
+make_nb_curve <- function(variable, panel_label) {
+  variable_range <- quantile(
+    nb_model_data[[variable]],
+    c(0.02, 0.98)
+  )
+
+  variable_values <- seq(
+    variable_range[1],
+    variable_range[2],
+    length.out = 100
+  )
+
+  if (variable == "noisy_stops") {
+    variable_values <- unique(round(variable_values))
+  }
+
+  prediction_data <- tibble(
+    vehicles = nb_reference_values$vehicles,
+    noisy_stops = nb_reference_values$noisy_stops,
+    start_temp_f = nb_reference_values$start_temp_f,
+    state_name = nb_reference_state,
+    Year = nb_reference_year
+  ) %>%
+    slice(rep(1, length(variable_values)))
+
+  prediction_data[[variable]] <- variable_values
+
+  prediction_data %>%
+    mutate(
+      focal_value = variable_values,
+      predicted_birds = as.numeric(
+        predict(
+          fit_nb,
+          newdata = prediction_data,
+          type = "response"
+        )
+      ),
+      Panel = panel_label
+    ) %>%
+    select(Panel, focal_value, predicted_birds)
+}
+
+
+
+
+nb_effect_curves <- bind_rows(
+  make_nb_curve("vehicles", "Vehicles"),
+  make_nb_curve("noisy_stops", "Noisy stops"),
+  make_nb_curve("start_temp_f", "Start temperature")
+)
+
+
+
+
+ggplot(
+  nb_effect_curves,
+  aes(x = focal_value, y = predicted_birds)
+) +
+  geom_line(color = "#0072B2", linewidth = 1.2) +
+  facet_wrap(~ Panel, scales = "free_x") +
+  scale_y_continuous(labels = scales::comma) +
+  labs(
+    title = "Adjusted Negative-Binomial Predictor Effects",
+    subtitle = paste0(
+      "Other predictors held at typical values; reference state: ",
+      nb_reference_state,
+      ", reference year: ",
+      nb_reference_year
+    ),
+    x = NULL,
+    y = "Predicted Birds per Route",
+    caption = "Curves show modeled associations, not causal effects."
+  ) +
+  theme_minimal(base_size = 12)
+```
+
+
+
+
+## Bird Conservation Regions in the United States
+
+The BCR polygons supplied in the local geodatabase cover North America. The
+map below intersects those polygons with U.S. state boundaries so Canadian
+and Mexican portions are excluded. Because the BBS road-based dataset used in
+this project does not include Hawaii, this display focuses on the contiguous
+United States.
+
+
+
+
+```{r us-bird-conservation-region-map, fig.width=13, fig.height=8, warning=FALSE, message=FALSE}
+if (!requireNamespace("sf", quietly = TRUE)) {
+  stop("The sf package is required to read and map the BCR geodatabase.")
+}
+
+
+
+
+bcr_zip_files <- list.files(
+  "datasets",
+  pattern = "^BCR.*\\.zip$",
+  full.names = TRUE
+)
+
+
+
+
+if (length(bcr_zip_files) != 1) {
+  stop(
+    "Expected exactly one BCR ZIP file in datasets, but found ",
+    length(bcr_zip_files),
+    "."
+  )
+}
+
+
+
+
+# Find the File Geodatabase directory stored inside the ZIP archive.
+bcr_archive_contents <- utils::unzip(
+  bcr_zip_files,
+  list = TRUE
+)$Name
+
+
+
+
+bcr_gdb_directory <- unique(
+  sub(
+    "/.*$",
+    "",
+    grep(
+      "^[^/]+\\.gdb/",
+      bcr_archive_contents,
+      value = TRUE
+    )
+  )
+)
+
+
+
+
+if (length(bcr_gdb_directory) != 1) {
+  stop("Could not identify one File Geodatabase inside the BCR ZIP file.")
+}
+
+
+
+
+# GDAL's /vsizip/ path reads the geodatabase without extracting another copy.
+bcr_data_source <- paste0(
+  "/vsizip/",
+  normalizePath(bcr_zip_files),
+  "/",
+  bcr_gdb_directory
+)
+
+
+
+
+bcr_north_america <- sf::st_read(
+  bcr_data_source,
+  layer = "BCR_Terrestrial_Master",
+  quiet = TRUE
+)
+
+
+
+
+# maps::map("state") supplies the contiguous U.S. state polygons. Transforming
+# both layers to the same Albers projection makes clipping and plotting stable.
+us_state_boundaries <- sf::st_as_sf(
+  maps::map(
+    "state",
+    fill = TRUE,
+    plot = FALSE
+  )
+) %>%
+  sf::st_transform(5070) %>%
+  sf::st_make_valid()
+
+
+
+
+previous_s2_setting <- sf::sf_use_s2()
+sf::sf_use_s2(FALSE)
+
+
+
+
+contiguous_us_outline <- sf::st_union(us_state_boundaries)
+
+
+
+
+bcr_us_candidates <- bcr_north_america %>%
+  sf::st_transform(5070) %>%
+  sf::st_crop(sf::st_bbox(contiguous_us_outline)) %>%
+  sf::st_make_valid()
+
+
+
+
+bcr_us_regions <- suppressWarnings(
+  sf::st_intersection(
+    bcr_us_candidates,
+    contiguous_us_outline
+  )
+) %>%
+  group_by(bcr_label, bcr_label_name) %>%
+  summarise(.groups = "drop") %>%
+  arrange(readr::parse_number(bcr_label)) %>%
+  mutate(
+    bcr_label = factor(
+      bcr_label,
+      levels = unique(bcr_label)
+    )
+  )
+
+
+
+
+sf::sf_use_s2(previous_s2_setting)
+
+
+
+
+bcr_label_locations <- suppressWarnings(
+  sf::st_point_on_surface(bcr_us_regions)
+)
+
+
+
+
+ggplot() +
+  geom_sf(
+    data = bcr_us_regions,
+    aes(fill = bcr_label),
+    color = "white",
+    linewidth = 0.3
+  ) +
+  geom_sf(
+    data = us_state_boundaries,
+    fill = NA,
+    color = "gray30",
+    linewidth = 0.22
+  ) +
+  geom_sf_text(
+    data = bcr_label_locations,
+    aes(label = bcr_label),
+    color = "black",
+    size = 3
+  ) +
+  scale_fill_viridis_d(
+    option = "C",
+    guide = "none"
+  ) +
+  labs(
+    title = "Bird Conservation Regions of the Contiguous United States",
+    subtitle = "White boundaries and labels identify the Bird Conservation Regions",
+    caption = paste0(
+      "BCR polygons are clipped to U.S. state boundaries; ",
+      "numbers correspond to the lookup table below."
+    )
+  ) +
+  theme_void() +
+  theme(
+    plot.background = element_rect(
+      fill = "white",
+      color = NA
+    ),
+    panel.background = element_rect(
+      fill = "white",
+      color = NA
+    ),
+    plot.title = element_text(face = "bold")
+  )
+
+
+
+
+bcr_us_lookup <- bcr_us_regions %>%
+  sf::st_drop_geometry() %>%
+  transmute(
+    BCR = as.character(bcr_label),
+    Bird_Conservation_Region = bcr_label_name
+  )
+
+
+
+
+bcr_us_lookup
+```
+
+
+
+
+## Bird Counts, Noise, and Their Relationship by BCR
+
+The BBS data contain observed bird counts rather than complete estimates of
+the true bird population. The map below therefore summarizes mean observed
+birds per route survey. The accompanying model tests whether the association
+between noisy stops and observed birds differs among BCRs.
+
+
+
+
+```{r bcr-noise-interaction-model-duplicate, eval=FALSE, include=FALSE}
+bcr_map_labels <- as.character(bcr_us_regions$bcr_label)
+
+
+
+
+bcr_analysis_data <- route_analysis_data %>%
+  mutate(
+    bcr_label = as.character(BCR)
+  ) %>%
+  filter(
+    bcr_label %in% bcr_map_labels,
+    complete.cases(
+      birds,
+      log_birds,
+      vehicles,
+      log_vehicles,
+      noisy_stops,
+      start_temp_f,
+      Year
+    )
+  ) %>%
+  mutate(
+    BCR = droplevels(factor(bcr_label)),
+    Year = droplevels(factor(Year))
+  )
+
+
+
+
+# The additive model permits different baseline bird counts among BCRs.
+bcr_additive_model <- lm(
+  log_birds ~ noisy_stops + log_vehicles +
+    start_temp_f + BCR + Year,
+  data = bcr_analysis_data
+)
+
+
+
+
+# The interaction model also permits a different noise slope in each BCR.
+bcr_noise_interaction_model <- lm(
+  log_birds ~ noisy_stops * BCR + log_vehicles +
+    start_temp_f + Year,
+  data = bcr_analysis_data
+)
+
+
+
+
+bcr_noise_interaction_test <- anova(
+  bcr_additive_model,
+  bcr_noise_interaction_model
+)
+
+
+
+
+bcr_noise_interaction_test
+
+
+
+
+bcr_summary_metrics <- bcr_analysis_data %>%
+  group_by(bcr_label) %>%
+  summarise(
+    route_surveys = n(),
+    physical_routes = n_distinct(route_key),
+    mean_bird_count = mean(birds),
+    mean_noisy_stops = mean(noisy_stops),
+    noise_bird_correlation = if (
+      sd(noisy_stops) > 0 &&
+        sd(birds) > 0
+    ) {
+      cor(
+        noisy_stops,
+        birds,
+        method = "spearman"
+      )
+    } else {
+      NA_real_
+    },
+    .groups = "drop"
+  )
+
+
+
+
+bcr_summary_metrics
+
+
+
+
+bcr_us_metrics <- bcr_us_regions %>%
+  mutate(
+    bcr_label = as.character(bcr_label)
+  ) %>%
+  left_join(
+    bcr_summary_metrics,
+    by = "bcr_label"
+  )
+
+
+
+
+bcr_metric_label_locations <- suppressWarnings(
+  sf::st_point_on_surface(bcr_us_metrics)
+)
+```
+
+
+
+
+```{r bcr-noise-interaction-model}
+bcr_map_labels <- as.character(bcr_us_regions$bcr_label)
+
+
+
+
+
+
+
+
+bcr_analysis_data <- route_analysis_data %>%
+ mutate(
+   bcr_label = as.character(BCR)
+ ) %>%
+ filter(
+   bcr_label %in% bcr_map_labels,
+   complete.cases(
+     birds,
+     log_birds,
+     vehicles,
+     log_vehicles,
+     noisy_stops,
+     start_temp_f,
+     Year
+   )
+ ) %>%
+ mutate(
+   BCR = droplevels(factor(bcr_label)),
+   Year = droplevels(factor(Year))
+ )
+
+
+
+
+
+
+
+
+# The additive model permits different baseline bird counts among BCRs.
+bcr_additive_model <- lm(
+ log_birds ~ noisy_stops + log_vehicles +
+   start_temp_f + BCR + Year,
+ data = bcr_analysis_data
+)
+
+
+
+
+
+
+
+
+# The interaction model also permits a different noise slope in each BCR.
+bcr_noise_interaction_model <- lm(
+ log_birds ~ noisy_stops * BCR + log_vehicles +
+   start_temp_f + Year,
+ data = bcr_analysis_data
+)
+
+
+
+
+
+
+
+
+bcr_noise_interaction_test <- anova(
+ bcr_additive_model,
+ bcr_noise_interaction_model
+)
+
+
+
+
+
+
+
+
+bcr_noise_interaction_test
+
+
+
+
+
+
+
+
+bcr_summary_metrics <- bcr_analysis_data %>%
+ group_by(bcr_label) %>%
+ summarise(
+   route_surveys = n(),
+   physical_routes = n_distinct(route_key),
+   mean_bird_count = mean(birds),
+   mean_noisy_stops = mean(noisy_stops),
+   noise_bird_correlation = if (
+     sd(noisy_stops) > 0 &&
+       sd(birds) > 0
+   ) {
+     cor(
+       noisy_stops,
+       birds,
+       method = "spearman"
+     )
+   } else {
+     NA_real_
+   },
+   .groups = "drop"
+ )
+
+
+
+
+
+
+
+
+bcr_summary_metrics
+
+
+
+
+
+
+
+
+bcr_us_metrics <- bcr_us_regions %>%
+ mutate(
+   bcr_label = as.character(bcr_label)
+ ) %>%
+ left_join(
+   bcr_summary_metrics,
+   by = "bcr_label"
+ )
+
+
+
+
+
+
+
+
+bcr_metric_label_locations <- suppressWarnings(
+ sf::st_point_on_surface(bcr_us_metrics)
+)
+```
+
+
+```{r bcr-bird-count-heat-map, fig.width=13, fig.height=8, warning=FALSE}
+ggplot() +
+ geom_sf(
+   data = bcr_us_metrics,
+   aes(fill = mean_bird_count),
+   color = "white",
+   linewidth = 0.3
+ ) +
+ geom_sf(
+   data = us_state_boundaries,
+   fill = NA,
+   color = "gray30",
+   linewidth = 0.22
+ ) +
+ geom_sf_text(
+   data = bcr_metric_label_locations,
+   aes(label = bcr_label),
+   color = "black",
+   size = 3
+ ) +
+ scale_fill_viridis_c(
+   option = "D",
+   direction = -1,
+   na.value = "gray85",
+   name = "Mean birds\nper survey",
+   labels = scales::comma
+ ) +
+ labs(
+   title = "Mean Observed Bird Count by Bird Conservation Region",
+   subtitle = "Average cleaned route-survey bird count from 1998 onward",
+   caption = paste0(
+     "Gray indicates a BCR without matched route surveys. ",
+     "This map shows observed counts, not causal effects or complete populations."
+   )
+ ) +
+ theme_void() +
+ theme(
+   plot.background = element_rect(fill = "white", color = NA),
+   panel.background = element_rect(fill = "white", color = NA),
+   plot.title = element_text(face = "bold"),
+   legend.position = "right"
+ )
+```
+
+
+
+
+
+
+
+
+```{r bcr-noise-heat-map, eval=FALSE, include=FALSE}
+ggplot() +
+ geom_sf(
+   data = bcr_us_metrics,
+   aes(fill = mean_noisy_stops),
+   color = "white",
+   linewidth = 0.3
+ ) +
+ geom_sf(
+   data = us_state_boundaries,
+   fill = NA,
+   color = "gray30",
+   linewidth = 0.22
+ ) +
+ geom_sf_text(
+   data = bcr_metric_label_locations,
+   aes(label = bcr_label),
+   color = "black",
+   size = 3
+ ) +
+ scale_fill_viridis_c(
+   option = "C",
+   na.value = "gray85",
+   name = "Mean noisy\nstops per survey"
+ ) +
+ labs(
+   title = "Mean Survey Noise by Bird Conservation Region",
+   subtitle = "Average number of the 50 survey stops marked as noisy",
+   caption = paste0(
+     "Higher values indicate more noisy stops recorded during BBS surveys; ",
+     "gray indicates no matched route surveys."
+   )
+ ) +
+ theme_void() +
+ theme(
+   plot.background = element_rect(fill = "white", color = NA),
+   panel.background = element_rect(fill = "white", color = NA),
+   plot.title = element_text(face = "bold"),
+   legend.position = "right"
+ )
+```
+
+
+
+
+
+
+
+
+```{r bcr-noise-bird-correlation-heat-map, eval=FALSE, include=FALSE}
+ggplot() +
+ geom_sf(
+   data = bcr_us_metrics,
+   aes(fill = noise_bird_correlation),
+   color = "white",
+   linewidth = 0.3
+ ) +
+ geom_sf(
+   data = us_state_boundaries,
+   fill = NA,
+   color = "gray30",
+   linewidth = 0.22
+ ) +
+ geom_sf_text(
+   data = bcr_metric_label_locations,
+   aes(label = bcr_label),
+   color = "black",
+   size = 3
+ ) +
+ scale_fill_gradient2(
+   low = "#3B4CC0",
+   mid = "white",
+   high = "#F4A259",
+   midpoint = 0,
+   limits = c(
+     -max(
+       abs(bcr_us_metrics$noise_bird_correlation),
+       na.rm = TRUE
+     ),
+     max(
+       abs(bcr_us_metrics$noise_bird_correlation),
+       na.rm = TRUE
+     )
+   ),
+   na.value = "gray85",
+   name = "Spearman\ncorrelation"
+ ) +
+ labs(
+   title = "Noise-Bird Correlation by Bird Conservation Region",
+   subtitle = paste0(
+     "Spearman correlation between noisy stops and observed bird counts ",
+     "within each BCR"
+   ),
+   caption = paste0(
+     "Blue indicates a negative association, orange a positive association, ",
+     "and white little association. Correlation does not establish causation."
+   )
+ ) +
+ theme_void() +
+ theme(
+   plot.background = element_rect(fill = "white", color = NA),
+   panel.background = element_rect(fill = "white", color = NA),
+   plot.title = element_text(face = "bold"),
+   legend.position = "right"
+ )
+```
+
+
+
+
+
+
+## Relationship Between BCR Region and Bird Count
+
+BCR is categorical, so its region number should not be correlated with bird
+count as though BCR 20 were twice BCR 10. The correlation ratio below measures
+how strongly differences among BCRs are associated with log bird counts
+overall. The per-region values compare surveys inside each BCR with surveys in
+all other BCRs.
+
+
+
+
+```{r bcr-bird-region-association}
+# One-way model for the overall association between BCR and bird count.
+bcr_bird_region_model <- lm(
+  log_birds ~ BCR,
+  data = bcr_analysis_data
+)
+
+
+
+
+bcr_region_anova <- anova(bcr_bird_region_model)
+
+
+
+
+# Eta-squared is the proportion of log-count variation associated with BCR.
+# Eta is the corresponding correlation ratio.
+bcr_eta_squared <- bcr_region_anova["BCR", "Sum Sq"] /
+  sum(bcr_region_anova[, "Sum Sq"])
+bcr_eta <- sqrt(bcr_eta_squared)
+
+
+
+
+bcr_overall_association <- tibble(
+  measure = c(
+    "Correlation ratio (eta)",
+    "Variation associated with BCR (eta-squared)",
+    "ANOVA p-value"
+  ),
+  value = c(
+    bcr_eta,
+    bcr_eta_squared,
+    bcr_region_anova["BCR", "Pr(>F)"]
+  )
+)
+
+
+
+
+bcr_overall_association
+
+
+
+
+# Point-biserial correlation for each BCR versus all other BCRs.
+bcr_bird_region_correlations <- lapply(
+  levels(bcr_analysis_data$BCR),
+  function(current_bcr) {
+    in_current_bcr <- as.numeric(
+      bcr_analysis_data$BCR == current_bcr
+    )
+    correlation_test <- cor.test(
+      in_current_bcr,
+      bcr_analysis_data$log_birds,
+      method = "pearson"
+    )
+
+    tibble(
+      bcr_label = current_bcr,
+      route_surveys = sum(in_current_bcr),
+      mean_bird_count = mean(
+        bcr_analysis_data$birds[in_current_bcr == 1]
+      ),
+      region_bird_correlation = unname(correlation_test$estimate),
+      p_value = correlation_test$p.value
+    )
+  }
+) %>%
+  bind_rows() %>%
+  left_join(
+    bcr_us_lookup,
+    by = c("bcr_label" = "BCR")
+  ) %>%
+  mutate(
+    bcr_display = paste0(
+      "BCR ",
+      bcr_label,
+      " — ",
+      Bird_Conservation_Region
+    )
+  ) %>%
+  arrange(desc(region_bird_correlation))
+
+
+
+
+bcr_bird_region_correlations
+```
+
+
+
+
+```{r bcr-bird-region-correlation-plot, fig.width=11, fig.height=9}
+ggplot(
+  bcr_bird_region_correlations,
+  aes(
+    x = region_bird_correlation,
+    y = reorder(bcr_display, region_bird_correlation),
+    color = region_bird_correlation
+  )
+) +
+  geom_vline(
+    xintercept = 0,
+    color = "gray55",
+    linetype = "dashed"
+  ) +
+  geom_segment(
+    aes(
+      x = 0,
+      xend = region_bird_correlation,
+      yend = reorder(bcr_display, region_bird_correlation)
+    ),
+    linewidth = 0.8
+  ) +
+  geom_point(size = 3) +
+  scale_color_gradient2(
+    low = "#3B4CC0",
+    mid = "white",
+    high = "#F4A259",
+    midpoint = 0,
+    name = "Correlation"
+  ) +
+  labs(
+    title = "Association Between Each BCR and Observed Bird Count",
+    subtitle = paste0(
+      "Point-biserial correlation of BCR membership with log bird count; ",
+      "each BCR is compared with all other BCRs"
+    ),
+    x = "Region–bird correlation",
+    y = "Bird Conservation Region (BCR)",
+    caption = paste0(
+      "Positive values indicate higher counts relative to other BCRs; ",
+      "negative values indicate lower counts. These are descriptive associations."
+    )
+  ) +
+  theme_minimal() +
+  theme(
+    plot.title = element_text(face = "bold"),
+    panel.grid.major.y = element_blank(),
+    legend.position = "right"
+  )
+```
+
+
+
+
+```{r bcr-normalized-bird-count-map, fig.width=13, fig.height=8, warning=FALSE}
+# Rescale the mean observed bird count so the lowest BCR equals 0 and the
+# highest BCR equals 1. All other regions fall proportionally between them.
+bcr_normalized_bird_map <- bcr_us_metrics %>%
+  mutate(
+    normalized_bird_count = scales::rescale(
+      mean_bird_count,
+      to = c(0, 1)
+    )
+  )
+
+
+
+
+bcr_normalized_bird_labels <- suppressWarnings(
+  sf::st_point_on_surface(bcr_normalized_bird_map)
+)
+
+
+
+
+ggplot() +
+  geom_sf(
+    data = bcr_normalized_bird_map,
+    aes(fill = normalized_bird_count),
+    color = "white",
+    linewidth = 0.3
+  ) +
+  geom_sf(
+    data = us_state_boundaries,
+    fill = NA,
+    color = "gray30",
+    linewidth = 0.22
+  ) +
+  geom_sf_text(
+    data = bcr_normalized_bird_labels,
+    aes(label = bcr_label),
+    color = "black",
+    size = 3
+  ) +
+  scale_fill_viridis_c(
+    option = "D",
+    direction = -1,
+    limits = c(0, 1),
+    breaks = seq(0, 1, by = 0.25),
+    na.value = "gray85",
+    name = "Normalized mean\nbird count (0–1)"
+  ) +
+  labs(
+    title = "Normalized Mean Observed Bird Count by Region",
+    subtitle = paste0(
+      "Mean bird count per route survey rescaled from 0 ",
+      "(lowest BCR) to 1 (highest BCR)"
+    ),
+    caption = paste0(
+      "The scale compares observed survey counts among BCRs; ",
+      "it is not an estimate of each region's complete bird population."
+    )
+  ) +
+  theme_void() +
+  theme(
+    plot.background = element_rect(fill = "white", color = NA),
+    panel.background = element_rect(fill = "white", color = NA),
+    plot.title = element_text(face = "bold"),
+    legend.position = "right"
+  )
+```

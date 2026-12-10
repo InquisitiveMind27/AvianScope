@@ -1,0 +1,948 @@
+```{r setup, warning=FALSE, message=FALSE}
+# Install pacman if needed
+if (!require("pacman")) install.packages("pacman")
+
+# Load packages
+pacman::p_load(
+  tidyverse,
+  ggplot2,
+  dplyr,
+  readr,
+  broom,
+  usmap,
+  sf
+)
+
+# Yellow-to-green-to-blue colors from the viridis family used in project.Rmd.
+soft_yellow <- "#FDE725"
+viridis_green <- "#35B779"
+viridis_blue <- "#31688E"
+yellow_green_blue_palette <- c(soft_yellow, viridis_green, viridis_blue)
+```
+
+```{r load-data}
+# Find every state/province bird-count file. Each file is summarized before
+# combining them so all 7+ million source rows do not stay in memory.
+state_files <- list.files(
+  "datasets/States",
+  pattern = "\\.csv$",
+  full.names = TRUE,
+  recursive = TRUE
+)
+
+# Fail with a clear message instead of a confusing join error further down.
+if (length(state_files) == 0) {
+  stop(
+    "No CSV files found in 'datasets/States'. Check that the folder exists ",
+    "relative to this .Rmd file's location (current working directory: ",
+    getwd(), ") and that it contains the per-state count files."
+  )
+}
+
+# Add all species together to get one total bird count per U.S. route survey.
+# CountryNum 840 restricts the combined files to U.S. states.
+bird_totals <- map_dfr(state_files, function(state_file) {
+  read_csv(
+    state_file,
+    col_select = c("RouteDataID", "CountryNum", "SpeciesTotal"),
+    na = c("", "NULL"),
+    show_col_types = FALSE,
+    progress = FALSE
+  ) %>%
+    filter(CountryNum == 840) %>%
+    group_by(RouteDataID) %>%
+    summarise(
+      birds = sum(SpeciesTotal, na.rm = TRUE),
+      .groups = "drop"
+    )
+})
+
+vehicle_raw <- read.csv(
+  "datasets/VehicleData.csv",
+  na.strings = c("NULL", "")
+)
+
+# Keep all U.S. state surveys and calculate vehicle and noise totals.
+# StateNum is kept (instead of dropped) so results can be broken out by state.
+route_data <- vehicle_raw %>%
+  filter(CountryNum == 840) %>%
+  mutate(
+    vehicles = rowSums(across(Car1:Car50), na.rm = TRUE),
+    noisy_stops = rowSums(across(Noise1:Noise50), na.rm = TRUE)
+  ) %>%
+  select(RouteDataID, StateNum, Route, Year, vehicles, noisy_stops)
+
+# Route start coordinates allow approximate distance-to-infrastructure tests.
+# The BBS only supplies the start point, not the full 24.5-mile route geometry.
+route_locations <- read.csv(
+  "datasets/Routes.csv",
+  na.strings = c("NULL", "")
+) %>%
+  filter(CountryNum == 840) %>%
+  select(StateNum, Route, Latitude, Longitude)
+
+# BBS StateNum codes for the U.S., taken directly from the dataset metadata
+# (Hawaii and D.C. are not part of the BBS road-based sampling frame).
+state_lookup <- tibble::tribble(
+  ~StateNum, ~state_name,          ~state_abb,
+  2,  "Alabama",        "AL",
+  3,  "Alaska",         "AK",
+  6,  "Arizona",        "AZ",
+  7,  "Arkansas",       "AR",
+  14, "California",     "CA",
+  17, "Colorado",       "CO",
+  18, "Connecticut",    "CT",
+  21, "Delaware",       "DE",
+  25, "Florida",        "FL",
+  27, "Georgia",        "GA",
+  33, "Idaho",          "ID",
+  34, "Illinois",       "IL",
+  35, "Indiana",        "IN",
+  36, "Iowa",           "IA",
+  38, "Kansas",         "KS",
+  39, "Kentucky",       "KY",
+  42, "Louisiana",      "LA",
+  44, "Maine",          "ME",
+  46, "Maryland",       "MD",
+  47, "Massachusetts",  "MA",
+  49, "Michigan",       "MI",
+  50, "Minnesota",      "MN",
+  51, "Mississippi",    "MS",
+  52, "Missouri",       "MO",
+  53, "Montana",        "MT",
+  54, "Nebraska",       "NE",
+  55, "Nevada",         "NV",
+  58, "New Hampshire",  "NH",
+  59, "New Jersey",     "NJ",
+  60, "New Mexico",     "NM",
+  61, "New York",       "NY",
+  63, "North Carolina", "NC",
+  64, "North Dakota",   "ND",
+  66, "Ohio",           "OH",
+  67, "Oklahoma",       "OK",
+  69, "Oregon",         "OR",
+  72, "Pennsylvania",   "PA",
+  77, "Rhode Island",   "RI",
+  80, "South Carolina", "SC",
+  81, "South Dakota",   "SD",
+  82, "Tennessee",      "TN",
+  83, "Texas",          "TX",
+  85, "Utah",           "UT",
+  87, "Vermont",        "VT",
+  88, "Virginia",       "VA",
+  89, "Washington",     "WA",
+  90, "West Virginia",  "WV",
+  91, "Wisconsin",      "WI",
+  92, "Wyoming",        "WY"
+)
+
+# Weather.csv supplies the official BBS data-quality flag (RunType) and start
+# temperature, which is recorded in either F or C depending on the state.
+weather_raw <- read.csv(
+  "datasets/Weather.csv",
+  na.strings = c("NULL", "")
+)
+
+weather_data <- weather_raw %>%
+  filter(CountryNum == 840) %>%
+  mutate(
+    start_temp_f = if_else(TempScale == "C", StartTemp * 9 / 5 + 32, StartTemp)
+  ) %>%
+  select(RouteDataID, RunType, start_temp_f, StartWind)
+
+# Match each total bird count with the corresponding vehicle/noise survey,
+# then attach the state name and weather-quality fields.
+bird_data <- route_data %>%
+  inner_join(bird_totals, by = "RouteDataID") %>%
+  left_join(state_lookup, by = "StateNum") %>%
+  left_join(route_locations, by = c("StateNum", "Route")) %>%
+  left_join(weather_data, by = "RouteDataID") %>%
+  mutate(
+    noise_level = case_when(
+      noisy_stops == 0 ~ "No noisy stops",
+      noisy_stops <= 5 ~ "1-5 noisy stops",
+      TRUE ~ "More than 5 noisy stops"
+    ),
+    wind_group = case_when(
+      StartWind <= 2 ~ "Calm to light wind (0-2)",
+      StartWind >= 3 ~ "Moderate to strong wind (3-5)",
+      TRUE ~ NA_character_
+    )
+  )
+```
+
+```{r clean-data}
+# Remove values that are physically implausible for an outdoor summer bird
+# survey rather than guessing arbitrary cutoffs:
+# - Start temperature: keep only -20F to 130F, a generous range that covers
+#   every BBS region (desert routes included). Anything outside that is a
+#   data-entry/unit error, not a real morning temperature.
+# - Bird counts: use Tukey's 1.5*IQR rule to flag extreme outliers rather
+#   than picking a number by eye. A handful of routes in the millions are
+#   almost certainly errors (duplicated rows, mis-joined species files, etc.)
+#   rather than real counts.
+temp_bounds <- c(-20, 130)
+
+bird_q <- quantile(bird_data$birds, c(0.25, 0.75), na.rm = TRUE)
+bird_upper <- bird_q[2] + 1.5 * (bird_q[2] - bird_q[1])
+
+bird_data_clean <- bird_data %>%
+  filter(
+    is.na(start_temp_f) | between(start_temp_f, temp_bounds[1], temp_bounds[2]),
+    birds <= bird_upper
+  )
+
+# Use one well-covered recent year for every graph and map. The joined data
+# contain 2,422 U.S. route surveys with temperature in 2022, compared with
+# 2,350 in 2023.
+analysis_year <- 2022
+
+bird_data_year <- bird_data_clean %>%
+  filter(Year == analysis_year)
+
+cat(
+  "Rows before cleaning:", nrow(bird_data), "\n",
+  "Rows after cleaning:", nrow(bird_data_clean), "\n",
+  "Rows removed:", nrow(bird_data) - nrow(bird_data_clean), "\n",
+  "Bird-count outlier cutoff (upper):", round(bird_upper), "\n",
+  "Rows used in", analysis_year, "graphs:", nrow(bird_data_year), "\n"
+)
+```
+
+```{r annual-comparison, fig.width=10, fig.height=5}
+# Compare individual routes within 2022; color represents excessive noise.
+ggplot(
+  bird_data_year,
+  aes(x = vehicles, y = birds, color = noisy_stops)
+) +
+  geom_point(alpha = 0.45, size = 1.5) +
+  geom_smooth(method = "lm", se = TRUE, color = "black", linewidth = 1) +
+  scale_color_gradientn(colors = yellow_green_blue_palette) +
+  scale_x_continuous(labels = scales::comma) +
+  scale_y_continuous(labels = scales::comma) +
+  labs(
+    title = paste("Vehicle Traffic and Bird Counts per U.S. Route,", analysis_year),
+    x = "Vehicles Recorded per Route",
+    y = "Birds Observed per Route",
+    color = "Noisy Stops"
+  ) +
+  theme_minimal()
+```
+
+```{r histogram, fig.width=10, fig.height=6}
+bird_data_year %>%
+  ggplot(aes(x = birds, fill = noise_level)) +
+  geom_histogram(
+    bins = 20,
+    position = "identity",
+    alpha = 0.8
+  ) +
+  scale_fill_manual(
+    values = c(
+      "No noisy stops" = soft_yellow,
+      "1-5 noisy stops" = viridis_green,
+      "More than 5 noisy stops" = viridis_blue
+    )
+  ) +
+  scale_x_continuous(labels = scales::comma) +
+  labs(
+    title = paste("Bird Counts per U.S. Route by Noise Level,", analysis_year),
+    x = "Birds Observed per Route",
+    y = "Number of Route Surveys",
+    fill = "Excessive Noise"
+  ) +
+  theme_minimal()
+```
+
+```{r state-summary}
+# State means supply the bird-count colors for the transmission-line map.
+state_summary <- bird_data_year %>%
+  filter(!is.na(state_name)) %>%
+  group_by(state_name, state_abb) %>%
+  summarise(
+    routes_surveyed = n(),
+    mean_birds = mean(birds, na.rm = TRUE),
+    mean_noisy_stops = mean(noisy_stops, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+```
+
+```{r powerline-state-map, fig.width=10, fig.height=6}
+# Public HIFLD transmission-line geometry, restricted to major lines carrying
+# at least 345 kV. The local file is a simplified, map-ready copy so this report
+# does not need an internet connection when it is rendered.
+high_voltage_lines <- readRDS("datasets/HighVoltageTransmissionLines.rds")
+
+# Calculate the distance from each 2022 route start to the nearest major line.
+powerline_route_data <- bird_data_year %>%
+  filter(complete.cases(Latitude, Longitude))
+
+powerline_route_points <- powerline_route_data %>%
+  st_as_sf(
+    coords = c("Longitude", "Latitude"),
+    crs = 4326,
+    remove = FALSE
+  ) %>%
+  st_transform(st_crs(high_voltage_lines))
+
+nearest_line <- st_nearest_feature(
+  powerline_route_points,
+  high_voltage_lines
+)
+
+powerline_route_data$powerline_distance_km <- as.numeric(
+  st_distance(
+    powerline_route_points,
+    high_voltage_lines[nearest_line, ],
+    by_element = TRUE
+  )
+) / 1000
+
+plot_usmap(
+  data = state_summary %>% rename(state = state_abb),
+  values = "mean_birds",
+  color = "white"
+) +
+  scale_fill_gradientn(
+    colors = yellow_green_blue_palette,
+    name = "Average\nbird count"
+  ) +
+  geom_sf(
+    data = high_voltage_lines,
+    inherit.aes = FALSE,
+    color = "#E76F51",
+    linewidth = 0.3,
+    alpha = 0.7
+  ) +
+  labs(
+    title = paste(
+      "Average Bird Count and Major U.S. Transmission Corridors,",
+      analysis_year
+    ),
+    subtitle = "Orange lines show transmission lines rated at 345 kV or higher",
+    caption = paste(
+      "Transmission-line source: HIFLD Electric Power Transmission Lines.",
+      "Smaller local distribution lines are not shown."
+    )
+  ) +
+  theme(legend.position = "right")
+```
+
+```{r powerline-distance-analysis, fig.width=10, fig.height=6}
+# Use pre-specified distance bands to display the route-level relationship.
+powerline_route_data <- powerline_route_data %>%
+  mutate(
+    distance_group = cut(
+      powerline_distance_km,
+      breaks = c(-Inf, 10, 25, 50, Inf),
+      labels = c("Within 10 km", "10-25 km", "25-50 km", "Over 50 km")
+    )
+  )
+
+powerline_distance_summary <- powerline_route_data %>%
+  group_by(distance_group) %>%
+  summarise(
+    routes = n(),
+    mean_birds = mean(birds),
+    median_birds = median(birds),
+    .groups = "drop"
+  )
+
+powerline_distance_summary
+
+ggplot(
+  powerline_route_data,
+  aes(x = distance_group, y = birds, fill = distance_group)
+) +
+  geom_boxplot(outlier.alpha = 0.1) +
+  stat_summary(
+    fun = mean,
+    geom = "point",
+    shape = 23,
+    size = 3,
+    fill = "white",
+    color = "black"
+  ) +
+  scale_fill_manual(
+    values = c(
+      "Within 10 km" = soft_yellow,
+      "10-25 km" = viridis_green,
+      "25-50 km" = "#26828E",
+      "Over 50 km" = viridis_blue
+    ),
+    guide = "none"
+  ) +
+  scale_y_continuous(labels = scales::comma) +
+  labs(
+    title = paste(
+      "Bird Counts and Distance to Major Transmission Lines,",
+      analysis_year
+    ),
+    subtitle = "White diamonds show mean birds observed per route",
+    x = "Distance from Route Start to Nearest 345+ kV Line",
+    y = "Birds Observed per Route",
+    caption = paste(
+      "Closer routes had higher observed counts, but this does not demonstrate",
+      "a beneficial or harmful causal effect of power lines."
+    )
+  ) +
+  theme_minimal()
+
+powerline_correlation <- cor.test(
+  powerline_route_data$birds,
+  powerline_route_data$powerline_distance_km,
+  method = "spearman",
+  exact = FALSE
+)
+
+# Test the distance relationship after broad geographic and survey controls.
+fit_powerline_year <- lm(
+  birds ~ log1p(powerline_distance_km) +
+    start_temp_f + vehicles + noisy_stops + state_name,
+  data = powerline_route_data
+)
+
+broom::tidy(fit_powerline_year) %>%
+  filter(term == "log1p(powerline_distance_km)")
+
+powerline_correlation
+```
+
+```{r lasso-model, fig.width=8, fig.height=5}
+# Let LASSO select among every measured 2022 factor used in this report while
+# controlling for state. State is represented by indicator columns.
+lasso_data <- powerline_route_data %>%
+  filter(
+    complete.cases(
+      birds,
+      powerline_distance_km,
+      vehicles,
+      noisy_stops,
+      start_temp_f,
+      StartWind,
+      RunType,
+      Latitude,
+      Longitude,
+      state_name
+    )
+  ) %>%
+  mutate(
+    log_powerline_distance = log1p(powerline_distance_km),
+    log_vehicles = log1p(vehicles),
+    RunType = factor(RunType),
+    state_name = factor(state_name)
+  )
+
+lasso_x <- model.matrix(
+  ~ log_powerline_distance + log_vehicles + noisy_stops +
+    start_temp_f + StartWind + RunType +
+    Latitude + Longitude + state_name,
+  data = lasso_data
+)[, -1, drop = FALSE]
+
+lasso_y <- lasso_data$birds
+
+# Reserve 20% of routes for a final test that is not used to choose lambda.
+set.seed(2022)
+lasso_train <- sample(
+  seq_len(nrow(lasso_data)),
+  floor(0.80 * nrow(lasso_data))
+)
+lasso_test <- setdiff(seq_len(nrow(lasso_data)), lasso_train)
+
+set.seed(2022)
+lasso_cv <- glmnet::cv.glmnet(
+  x = lasso_x[lasso_train, , drop = FALSE],
+  y = lasso_y[lasso_train],
+  alpha = 1,
+  nfolds = 10,
+  type.measure = "mse",
+  standardize = TRUE
+)
+
+# lambda.1se favors a simpler model whose validation error remains within one
+# standard error of the minimum.
+lasso_test_prediction <- as.numeric(
+  predict(
+    lasso_cv,
+    newx = lasso_x[lasso_test, , drop = FALSE],
+    s = "lambda.1se"
+  )
+)
+
+lasso_metrics <- tibble(
+  test_routes = length(lasso_test),
+  RMSE = sqrt(
+    mean(
+      (
+        lasso_y[lasso_test] -
+          lasso_test_prediction
+      )^2
+    )
+  ),
+  MAE = mean(
+    abs(
+      lasso_y[lasso_test] -
+        lasso_test_prediction
+    )
+  ),
+  R_squared = 1 -
+    sum(
+      (
+        lasso_y[lasso_test] -
+          lasso_test_prediction
+      )^2
+    ) /
+    sum(
+      (
+        lasso_y[lasso_test] -
+          mean(lasso_y[lasso_test])
+      )^2
+    )
+)
+
+lasso_coefficient_matrix <- as.matrix(
+  coef(lasso_cv, s = "lambda.1se")
+)
+
+lasso_coefficients <- tibble(
+  term = rownames(lasso_coefficient_matrix),
+  coefficient = as.numeric(lasso_coefficient_matrix[, 1])
+) %>%
+  filter(
+    term != "(Intercept)",
+    coefficient != 0
+  ) %>%
+  arrange(desc(abs(coefficient)))
+
+# Show the measured factors separately from the many state control indicators.
+lasso_measured_factors <- lasso_coefficients %>%
+  filter(!startsWith(term, "state_name"))
+
+lasso_metrics
+lasso_measured_factors
+
+lasso_cv_data <- tibble(
+  lambda = lasso_cv$lambda,
+  validation_mse = lasso_cv$cvm,
+  lower = lasso_cv$cvm - lasso_cv$cvsd,
+  upper = lasso_cv$cvm + lasso_cv$cvsd
+)
+
+ggplot(
+  lasso_cv_data,
+  aes(x = log(lambda), y = validation_mse)
+) +
+  geom_ribbon(
+    aes(ymin = lower, ymax = upper),
+    fill = soft_yellow,
+    alpha = 0.45
+  ) +
+  geom_line(color = viridis_blue, linewidth = 1) +
+  geom_vline(
+    xintercept = log(lasso_cv$lambda.1se),
+    linetype = "dashed",
+    color = viridis_green,
+    linewidth = 1
+  ) +
+  labs(
+    title = paste("LASSO Cross-Validation,", analysis_year),
+    subtitle = "Dashed line shows the selected one-standard-error lambda",
+    x = "Log Lambda",
+    y = "Cross-Validated Mean Squared Error"
+  ) +
+  theme_minimal()
+```
+
+```{r state-lasso-models, fig.width=11, fig.height=8}
+# Fit separate LASSO models only for states with at least 50 cleaned routes.
+# Smaller state samples do not support stable within-state cross-validation.
+state_lasso_data <- powerline_route_data %>%
+  filter(
+    complete.cases(
+      birds,
+      powerline_distance_km,
+      vehicles,
+      noisy_stops,
+      start_temp_f,
+      StartWind,
+      RunType,
+      Latitude,
+      Longitude,
+      state_name
+    )
+  ) %>%
+  mutate(
+    log_powerline_distance = log1p(powerline_distance_km),
+    log_vehicles = log1p(vehicles)
+  )
+
+eligible_states <- state_lasso_data %>%
+  count(state_name, name = "routes") %>%
+  filter(routes >= 50) %>%
+  arrange(state_name)
+
+state_predictors <- c(
+  "log_powerline_distance",
+  "log_vehicles",
+  "noisy_stops",
+  "start_temp_f",
+  "StartWind",
+  "RunType",
+  "Latitude",
+  "Longitude"
+)
+
+state_factor_labels <- c(
+  log_powerline_distance = "Power-line distance",
+  log_vehicles = "Vehicles",
+  noisy_stops = "Noisy stops",
+  start_temp_f = "Temperature",
+  StartWind = "Wind",
+  RunType = "Survey quality",
+  Latitude = "Latitude",
+  Longitude = "Longitude"
+)
+
+state_lasso_coefficients <- vector("list", nrow(eligible_states))
+state_lasso_performance <- vector("list", nrow(eligible_states))
+
+for (i in seq_len(nrow(eligible_states))) {
+  current_state <- eligible_states$state_name[i]
+  current_data <- state_lasso_data %>%
+    filter(state_name == current_state)
+
+  current_x <- as.matrix(
+    current_data %>% select(all_of(state_predictors))
+  )
+
+  # Remove predictors with no within-state variation.
+  current_keep <- apply(current_x, 2, sd, na.rm = TRUE) > 0
+  current_x <- current_x[, current_keep, drop = FALSE]
+
+  set.seed(2022 + i)
+  current_cv <- glmnet::cv.glmnet(
+    x = current_x,
+    y = current_data$birds,
+    alpha = 1,
+    nfolds = 5,
+    type.measure = "mse",
+    standardize = TRUE
+  )
+
+  current_coefficient_matrix <- as.matrix(
+    coef(current_cv, s = "lambda.1se")
+  )
+
+  state_lasso_coefficients[[i]] <- tibble(
+    state_name = current_state,
+    factor = rownames(current_coefficient_matrix),
+    coefficient = as.numeric(current_coefficient_matrix[, 1])
+  ) %>%
+    filter(
+      factor != "(Intercept)",
+      coefficient != 0
+    )
+
+  selected_lambda_row <- which.min(
+    abs(current_cv$lambda - current_cv$lambda.1se)
+  )
+  current_cv_mse <- current_cv$cvm[selected_lambda_row]
+
+  state_lasso_performance[[i]] <- tibble(
+    state_name = current_state,
+    routes = nrow(current_data),
+    CV_RMSE = sqrt(current_cv_mse),
+    CV_R_squared = 1 - current_cv_mse / var(current_data$birds)
+  )
+}
+
+state_lasso_coefficients <- bind_rows(state_lasso_coefficients)
+
+state_selected_factors <- state_lasso_coefficients %>%
+  mutate(
+    factor_name = unname(state_factor_labels[factor]),
+    direction = if_else(coefficient > 0, " (+)", " (-)")
+  ) %>%
+  group_by(state_name) %>%
+  summarise(
+    selected_factors = paste0(
+      factor_name,
+      direction,
+      collapse = ", "
+    ),
+    .groups = "drop"
+  )
+
+state_lasso_summary <- bind_rows(state_lasso_performance) %>%
+  left_join(state_selected_factors, by = "state_name") %>%
+  mutate(
+    selected_factors = replace_na(selected_factors, "None")
+  ) %>%
+  arrange(desc(CV_R_squared))
+
+state_lasso_summary
+
+state_vehicle_lasso_data <- eligible_states %>%
+  left_join(
+    state_lasso_coefficients %>%
+      filter(factor == "log_vehicles") %>%
+      select(state_name, coefficient),
+    by = "state_name"
+  ) %>%
+  mutate(
+    coefficient = replace_na(coefficient, 0),
+    lasso_result = case_when(
+      coefficient > 0 ~ "Selected: positive",
+      coefficient < 0 ~ "Selected: negative",
+      TRUE ~ "Not selected"
+    ),
+    lasso_result = factor(
+      lasso_result,
+      levels = c(
+        "Selected: positive",
+        "Selected: negative",
+        "Not selected"
+      )
+    ),
+    state_name = factor(
+      state_name,
+      levels = state_name[order(coefficient)]
+    )
+  )
+
+state_lasso_plot <- ggplot(
+  state_vehicle_lasso_data,
+  aes(x = coefficient, y = state_name, fill = lasso_result)
+) +
+  geom_vline(xintercept = 0, color = "gray45", linewidth = 0.5) +
+  geom_segment(
+    aes(x = 0, xend = coefficient, yend = state_name),
+    color = "gray65",
+    linewidth = 1
+  ) +
+  geom_point(shape = 21, size = 4.5, color = "white", stroke = 0.5) +
+  scale_fill_manual(
+    values = c(
+      "Selected: positive" = soft_yellow,
+      "Selected: negative" = viridis_blue,
+      "Not selected" = "#D9D9D9"
+    ),
+    drop = FALSE,
+    name = "LASSO result"
+  ) +
+  labs(
+    title = paste("Bird-Vehicle Relationship by State,", analysis_year),
+    subtitle = paste(
+      "Vehicle coefficient from each state's LASSO model;",
+      "states at zero were not selected"
+    ),
+    x = "LASSO coefficient for log(vehicle count + 1)",
+    y = NULL,
+    caption = paste(
+      "Only states with at least 50 cleaned routes are shown.",
+      "The coefficient is adjusted for the other candidate predictors in the model."
+    )
+  ) +
+  theme_minimal() +
+  theme(
+    panel.grid.major.y = element_blank(),
+    panel.grid.minor = element_blank(),
+    legend.position = "bottom"
+  )
+
+state_lasso_plot
+```
+
+```{r wind-check, fig.width=9, fig.height=6}
+# Stronger wind can change both bird activity and the observer's ability to
+# hear birds. Compare routes beginning in Beaufort categories 0-2 with the
+# relatively small group beginning in categories 3-5.
+wind_summary <- bird_data_year %>%
+  filter(!is.na(wind_group)) %>%
+  group_by(wind_group) %>%
+  summarise(
+    routes = n(),
+    mean_birds = mean(birds),
+    median_birds = median(birds),
+    .groups = "drop"
+  )
+
+wind_summary
+
+bird_data_year %>%
+  filter(!is.na(wind_group)) %>%
+  ggplot(aes(x = wind_group, y = birds, fill = wind_group)) +
+  geom_boxplot(width = 0.6, outlier.alpha = 0.12) +
+  stat_summary(
+    fun = mean,
+    geom = "point",
+    shape = 23,
+    size = 3,
+    fill = "white",
+    color = "black"
+  ) +
+  scale_fill_manual(
+    values = c(
+      "Calm to light wind (0-2)" = viridis_green,
+      "Moderate to strong wind (3-5)" = viridis_blue
+    ),
+    guide = "none"
+  ) +
+  scale_y_continuous(labels = scales::comma) +
+  labs(
+    title = paste("Bird Counts by Wind Conditions,", analysis_year),
+    subtitle = "White diamonds show group means; wind uses the Beaufort scale",
+    x = "Wind at the Start of the Survey",
+    y = "Birds Observed per Route",
+    caption = paste(
+      "Stronger wind may affect bird activity and detection.",
+      "This graph does not prove a change in the true bird population."
+    )
+  ) +
+  theme_minimal()
+
+# Spearman correlation with the higher-wind indicator.
+wind_analysis <- bird_data_year %>%
+  filter(!is.na(StartWind)) %>%
+  mutate(windy = StartWind >= 3)
+
+wind_correlation <- cor.test(
+  wind_analysis$birds,
+  as.integer(wind_analysis$windy),
+  method = "spearman",
+  exact = FALSE
+)
+
+wind_correlation
+```
+
+```{r lasso-qq-plot, fig.width=11, fig.height=5}
+# Check the shape of the held-out prediction errors in the three states where
+# the state LASSO models retained vehicle activity.
+lasso_all_test_residuals <- tibble(
+  state_name = as.character(lasso_data$state_name[lasso_test]),
+  predicted_birds = lasso_test_prediction,
+  residual = lasso_y[lasso_test] - lasso_test_prediction
+)
+
+lasso_test_residuals <- lasso_all_test_residuals %>%
+  filter(
+    state_name %in% c(
+      "California",
+      "Alabama",
+      "Washington"
+    )
+  ) %>%
+  mutate(
+    state_name = factor(
+      state_name,
+      levels = c(
+        "California",
+        "Alabama",
+        "Washington"
+      )
+    )
+  )
+
+lasso_qq_plot <- ggplot(
+  lasso_test_residuals,
+  aes(sample = residual)
+) +
+  stat_qq(
+    color = viridis_blue,
+    alpha = 0.7,
+    size = 2
+  ) +
+  stat_qq_line(
+    color = viridis_green,
+    linewidth = 1
+  ) +
+  facet_wrap(~ state_name, scales = "free") +
+  labs(
+    title = paste("Q-Q Plots of LASSO Test Residuals,", analysis_year),
+    subtitle = "California, Alabama, and Washington shown separately",
+    x = "Theoretical Normal Quantiles",
+    y = "Observed Residual Quantiles",
+    caption = paste(
+      "Residual = observed bird count - predicted bird count.",
+      "Points near each green line are approximately normal."
+    )
+  ) +
+  theme_minimal()
+
+lasso_qq_plot
+```
+
+```{r all-states-lasso-qq-plot, fig.width=8, fig.height=6}
+# Combine the held-out residuals from every state into one overall diagnostic.
+all_states_lasso_qq_plot <- ggplot(
+  lasso_all_test_residuals,
+  aes(sample = residual)
+) +
+  stat_qq(
+    color = viridis_blue,
+    alpha = 0.65,
+    size = 2
+  ) +
+  stat_qq_line(
+    color = viridis_green,
+    linewidth = 1
+  ) +
+  labs(
+    title = paste("Q-Q Plot of LASSO Test Residuals,", analysis_year),
+    subtitle = "All states combined",
+    x = "Theoretical Normal Quantiles",
+    y = "Observed Residual Quantiles",
+    caption = paste(
+      scales::comma(nrow(lasso_all_test_residuals)),
+      "held-out survey routes are included.",
+      "Points near the green line are approximately normal."
+    )
+  ) +
+  theme_minimal()
+
+all_states_lasso_qq_plot
+```
+
+```{r all-states-lasso-residual-plot, fig.width=8, fig.height=6}
+all_states_lasso_residual_plot <- ggplot(
+  lasso_all_test_residuals,
+  aes(x = predicted_birds, y = residual)
+) +
+  geom_hline(
+    yintercept = 0,
+    color = "gray45",
+    linetype = "dashed",
+    linewidth = 0.8
+  ) +
+  geom_point(
+    color = viridis_blue,
+    alpha = 0.55,
+    size = 2
+  ) +
+  geom_smooth(
+    method = "loess",
+    formula = y ~ x,
+    se = TRUE,
+    color = viridis_green,
+    fill = soft_yellow,
+    linewidth = 1
+  ) +
+  scale_x_continuous(labels = scales::comma) +
+  scale_y_continuous(labels = scales::comma) +
+  labs(
+    title = paste("LASSO Residual Plot,", analysis_year),
+    subtitle = "Held-out survey routes from all states combined",
+    x = "Predicted Birds per Route",
+    y = "Residual (Observed - Predicted)",
+    caption = paste(
+      "A well-behaved model should show points scattered randomly around zero.",
+      "The green curve highlights any systematic pattern."
+    )
+  ) +
+  theme_minimal()
+
+all_states_lasso_residual_plot
+```

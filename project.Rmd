@@ -1,0 +1,121 @@
+```{r setup, warning=FALSE, message=FALSE}
+# Install pacman if needed
+if (!require("pacman")) install.packages("pacman")
+
+# Load packages
+pacman::p_load(
+  tidyverse,
+  ggplot2,
+  dplyr,
+  readr
+)
+```
+
+```{r load-data}
+# Find every state/province bird-count file. Each file is summarized before
+# combining them so all 7+ million source rows do not stay in memory.
+state_files <- list.files(
+  "datasets/States",
+  pattern = "\\.csv$",
+  full.names = TRUE
+)
+
+# Add all species together to get one total bird count per U.S. route survey.
+# CountryNum 840 restricts the combined files to U.S. states.
+bird_totals <- map_dfr(state_files, function(state_file) {
+  read_csv(
+    state_file,
+    col_select = c("RouteDataID", "CountryNum", "SpeciesTotal"),
+    na = c("", "NULL"),
+    show_col_types = FALSE,
+    progress = FALSE
+  ) %>%
+    filter(CountryNum == 840) %>%
+    group_by(RouteDataID) %>%
+    summarise(
+      birds = sum(SpeciesTotal, na.rm = TRUE),
+      .groups = "drop"
+    )
+})
+
+vehicle_raw <- read.csv(
+  "datasets/VehicleData.csv",
+  na.strings = c("NULL", "")
+)
+
+# Keep all U.S. state surveys and calculate vehicle and noise totals.
+route_data <- vehicle_raw %>%
+  filter(CountryNum == 840) %>%
+  mutate(
+    vehicles = rowSums(across(Car1:Car50), na.rm = TRUE),
+    noisy_stops = rowSums(across(Noise1:Noise50), na.rm = TRUE)
+  ) %>%
+  select(RouteDataID, Year, vehicles, noisy_stops)
+
+# Match each total bird count with the corresponding vehicle/noise survey.
+bird_data <- route_data %>%
+  inner_join(bird_totals, by = "RouteDataID") %>%
+  mutate(
+    noise_level = case_when(
+      noisy_stops == 0 ~ "No noisy stops",
+      noisy_stops <= 5 ~ "1-5 noisy stops",
+      TRUE ~ "More than 5 noisy stops"
+    )
+  )
+```
+
+```{r linear-regression}
+# Model the total bird count while accounting for survey year.
+fit <- lm(
+  birds ~ vehicles + noisy_stops + factor(Year),
+  data = bird_data
+)
+
+summary(fit)
+```
+
+```{r annual-comparison, fig.width=10, fig.height=5}
+# Average by year so years with more surveyed routes are comparable.
+annual_data <- bird_data %>%
+  group_by(Year) %>%
+  summarise(
+    mean_birds = mean(birds),
+    mean_vehicles = mean(vehicles),
+    mean_noisy_stops = mean(noisy_stops),
+    routes_surveyed = n_distinct(RouteDataID),
+    .groups = "drop"
+  )
+
+# Vehicle traffic versus bird counts; color represents excessive noise.
+ggplot(
+  annual_data,
+  aes(x = mean_vehicles, y = mean_birds, color = mean_noisy_stops)
+) +
+  geom_point(size = 3) +
+  scale_color_viridis_c() +
+  labs(
+    title = "Vehicle Traffic and Bird Counts Across U.S. States by Year",
+    x = "Average Vehicles Recorded per Route",
+    y = "Average Birds Observed per Route",
+    color = "Average Noisy Stops"
+  ) +
+  theme_minimal()
+```
+
+```{r histogram, fig.width=14, fig.height=12}
+bird_data %>%
+  ggplot(aes(x = birds, fill = noise_level)) +
+  geom_histogram(
+    bins = 20,
+    position = "identity",
+    alpha = 0.6
+  ) +
+  facet_wrap(~ Year) +
+  labs(
+    title = "Total Bird Counts per Route Across U.S. States by Year and Noise Level",
+    x = "Birds Observed per Route",
+    y = "Number of Route Surveys",
+    fill = "Excessive Noise"
+  ) +
+  theme_minimal()
+```

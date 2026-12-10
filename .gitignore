@@ -27,3 +27,8 @@ Thumbs.db
 venv/
 .venv/
 __pycache__/
+
+
+# Large trained research models
+models/*.rds
+

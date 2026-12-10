@@ -1,0 +1,78 @@
+"term","estimate"
+"(Intercept)",6.44312875281916
+"vehicles",0.000443597023973588
+"noisy_stops",-0.00403233256321537
+"start_temp_f",0.000452445737947912
+"state_nameAlaska",-0.231367082614101
+"state_nameArizona",-0.234512609219351
+"state_nameArkansas",0.0382084560199318
+"state_nameCalifornia",-0.0689386208923167
+"state_nameColorado",-0.0793130988841686
+"state_nameConnecticut",0.0330321810222369
+"state_nameDelaware",0.383738434172604
+"state_nameFlorida",-0.117880234396692
+"state_nameGeorgia",0.0191967657298077
+"state_nameIdaho",-0.104384601101305
+"state_nameIllinois",0.345813912245488
+"state_nameIndiana",0.365796841850825
+"state_nameIowa",0.309888885739833
+"state_nameKansas",0.245671863343459
+"state_nameKentucky",0.275643884960657
+"state_nameLouisiana",0.119929896054832
+"state_nameMaine",-0.303336290113103
+"state_nameMaryland",0.281433826173507
+"state_nameMassachusetts",0.0112876195271667
+"state_nameMichigan",0.101840274028897
+"state_nameMinnesota",0.182663753269874
+"state_nameMississippi",-0.0193181455834298
+"state_nameMissouri",0.21151591915337
+"state_nameMontana",0.00600510542906558
+"state_nameNebraska",0.254246146670382
+"state_nameNevada",-0.442132780651937
+"state_nameNew Hampshire",-0.178215413516529
+"state_nameNew Jersey",0.00951689560407293
+"state_nameNew Mexico",-0.350799674948208
+"state_nameNew York",0.109967937206731
+"state_nameNorth Carolina",0.069800870788516
+"state_nameNorth Dakota",0.469341069802563
+"state_nameOhio",0.315659889729146
+"state_nameOklahoma",0.122794059449993
+"state_nameOregon",-0.18633563502969
+"state_namePennsylvania",0.20643586945393
+"state_nameRhode Island",0.233057909362974
+"state_nameSouth Carolina",-0.0855583798903722
+"state_nameSouth Dakota",0.208598348523427
+"state_nameTennessee",0.113214047403357
+"state_nameTexas",0.00729391102928632
+"state_nameUtah",-0.44398565369929
+"state_nameVermont",-0.184482084649228
+"state_nameVirginia",-0.034157140948249
+"state_nameWashington",0.0164239188052843
+"state_nameWest Virginia",0.0421389457573177
+"state_nameWisconsin",0.264290219826201
+"state_nameWyoming",-0.2298908180936
+"factor(Year)1999",0.00598867560779444
+"factor(Year)2000",-0.000597691550128459
+"factor(Year)2001",-0.014661907855418
+"factor(Year)2002",-0.0181932732827568
+"factor(Year)2003",-0.0262712483218829
+"factor(Year)2004",-0.0301866658976437
+"factor(Year)2005",-0.0237528358305392
+"factor(Year)2006",-0.0240857094889361
+"factor(Year)2007",-0.0274381510771741
+"factor(Year)2008",-0.0570416328938004
+"factor(Year)2009",-0.0313134173856075
+"factor(Year)2010",-0.0530141590009447
+"factor(Year)2011",-0.0787276979568564
+"factor(Year)2012",-0.0873911802366219
+"factor(Year)2013",-0.0995542325651843
+"factor(Year)2014",-0.0939173500268441
+"factor(Year)2015",-0.0598797511967594
+"factor(Year)2016",-0.0628764182920922
+"factor(Year)2017",-0.0782638267257558
+"factor(Year)2018",-0.100637441985295
+"factor(Year)2019",-0.105679485190059
+"factor(Year)2021",-0.131072083560583
+"factor(Year)2022",-0.114507901964795
+"factor(Year)2023",-0.0905289232021135
+"factor(Year)2024",-0.0753837276750047

@@ -1,0 +1,29 @@
+# Large raw research datasets
+datasets/50-StopData/
+datasets/States/
+datasets/VehicleData.csv
+datasets/BCR_*.zip
+
+# Duplicate documentation
+datasets/Completeness_Report*.pdf
+datasets/North American Breeding Bird Survey*.xml
+datasets/HighVoltageTransmissionLines.rds
+
+# System files
+.DS_Store
+Thumbs.db
+
+# R environment files
+.Rhistory
+.RData
+.Ruserdata
+.Rproj.user/
+
+# IDE files
+.idea/
+.vscode/
+
+# Python environment
+venv/
+.venv/
+__pycache__/

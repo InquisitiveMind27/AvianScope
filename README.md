@@ -116,7 +116,7 @@ The relationships identified in this project are statistical associations and do
 
 ## Data Source
 
-This project uses publicly available data from the North American Breeding Bird Survey (1966â€“2024), published by the U.S. Geological Survey.
+This project uses publicly available data from the North American Breeding Bird Survey (1966 and 2024), published by the U.S. Geological Survey.
 
 Dataset: https://doi.org/10.5066/P14SNUV4
 
